@@ -2,6 +2,8 @@ import type { ProviderResponse } from "../types.ts";
 import { headersToRecord } from "./headers.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+const REQUEST_BODY_TIMEOUT_PATTERN =
+	/(?<![a-z0-9_])user_request_timeout(?![a-z0-9_])|timed out reading request body|use a smaller request size/i;
 
 interface ProviderRetryOptions {
 	maxRetries?: number;
@@ -36,6 +38,7 @@ function isRetryableProviderError(error: ProviderError): boolean {
 	if (shouldRetry === "false") return false;
 
 	if (error.status === undefined) return true;
+	if (error.status === 408 && REQUEST_BODY_TIMEOUT_PATTERN.test(error.message)) return false;
 	return (
 		error.status === 408 ||
 		error.status === 409 ||

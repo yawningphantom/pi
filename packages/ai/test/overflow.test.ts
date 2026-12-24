@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AssistantMessage } from "../src/types.ts";
-import { isContextOverflow, isRecoverableLength } from "../src/utils/overflow.ts";
+import { isContextOverflow, isRecoverableLength, isRequestSizeOverflow } from "../src/utils/overflow.ts";
 
 function createErrorMessage(errorMessage: string, provider = "ollama"): AssistantMessage {
 	return {
@@ -35,13 +35,19 @@ describe("isContextOverflow", () => {
 	it.each([
 		'github-copilot API error (413): {"message":"failed to parse request","code":""}', // formatProviderError prefix
 		"custom-provider API error (413): Payload Too Large", // any provider, not just Copilot
+		"company.copilot API error (413): Request Entity Too Large", // dotted custom provider ID
+		"413 Request Entity Too Large", // gateway/ingress plain-text 413
 		'413 {"error":{"message":"failed to parse request","code":""}}', // raw SDK error
 		'413: {"code":"plugin_request_too_large","message":"request too large"}', // status alone indicates overflow
 		"413", // bare status at end of string
+		'github-copilot API error (408): {"message":"Timed out reading request body. Try again, or use a smaller request size.","code":"user_request_timeout"}',
+		'400: {"message":"body too large: 9722455 bytes, limit 8388608","type":"invalid_request_error"}',
+		'400: {"message":"Request body is too large","type":"invalid_request_error","code":"request_body_too_large"}',
 	])("detects provider-independent request-size overflow: %s", (errorMessage) => {
 		// The request can exceed the byte limit even with zero usage and a large token window.
 		expect(isContextOverflow(createErrorMessage(errorMessage), 1_000_000)).toBe(true);
 		expect(isContextOverflow(createErrorMessage(errorMessage))).toBe(true);
+		expect(isRequestSizeOverflow(createErrorMessage(errorMessage))).toBe(true);
 	});
 
 	// OpenCode Go reports its request body cap as HTTP 400. The "Upstream request failed" prefix also
@@ -260,5 +266,16 @@ describe("isContextOverflow", () => {
 	it("does not treat zero-output length stops far below context as context overflow", () => {
 		const message = createLengthStopMessage({ input: 100, cacheRead: 0, output: 0 });
 		expect(isContextOverflow(message, 200000)).toBe(false);
+	});
+
+	it("distinguishes request byte-size overflow from token-window overflow", () => {
+		expect(isRequestSizeOverflow(createErrorMessage("prompt is too long: 213462 tokens > 200000 maximum"))).toBe(
+			false,
+		);
+		expect(isRequestSizeOverflow(createErrorMessage("Your input exceeds the context window of this model"))).toBe(
+			false,
+		);
+		expect(isRequestSizeOverflow(createErrorMessage("400 status code (no body)", "cerebras"))).toBe(false);
+		expect(isRequestSizeOverflow(createErrorMessage("413 status code (no body)", "cerebras"))).toBe(true);
 	});
 });

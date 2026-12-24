@@ -141,6 +141,9 @@ describe("builtin providers", () => {
 			maxRequestBytes: 20 * 1024 * 1024,
 			images: { maxPerRequest: 3600 },
 		});
+		expect(getBuiltinModel("github-copilot", "gemini-4-carbon").inputLimits?.maxRequestBytes).toBe(5 * 1024 * 1024);
+		expect(getBuiltinModel("github-copilot", "claude-opus-4.8").inputLimits?.maxRequestBytes).toBe(32 * 1024 * 1024);
+		expect(getBuiltinModel("github-copilot", "gpt-5.3-codex").inputLimits?.maxRequestBytes).toBe(32 * 1024 * 1024);
 	});
 
 	it("does not infer image limits from gateway API compatibility", () => {

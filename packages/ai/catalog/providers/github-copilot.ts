@@ -1,5 +1,13 @@
 import type { Api, ClassifierModel, Model, ThinkingLevelMap } from "../../src/types.ts";
-import { addMissing, type ChatModel, defineProvider, mergeCompat, mergeThinking, modelsDevModels } from "../define.ts";
+import {
+	addMissing,
+	type ChatModel,
+	defineProvider,
+	mergeCompat,
+	mergeThinking,
+	modelsDevModels,
+	withInputLimits,
+} from "../define.ts";
 import {
 	CLAUDE_55_THINKING_LEVELS,
 	enableClaudeMidConvoEffort,
@@ -177,5 +185,10 @@ export default defineProvider({
 		if (model.api === "openai-responses" && OPENAI_MID_CONVO_EFFORT_MODEL_IDS.has(model.id)) {
 			mergeCompat(model as Model<"openai-responses">, { supportsMidConvoEffort: true });
 		}
+		// Copilot's /chat/completions ingress rejects HTTP bodies over 5 MiB with 413 Request Entity Too Large;
+		// /v1/messages and /responses accept up to 32 MiB (checked 2026-12-24).
+		withInputLimits(model, {
+			maxRequestBytes: model.api === "openai-completions" ? 5 * 1024 * 1024 : 32 * 1024 * 1024,
+		});
 	},
 });

@@ -52,6 +52,21 @@ describe("InteractiveMode bug report hints", () => {
 		expect(context.suggestBugReport).not.toHaveBeenCalled();
 	});
 
+	test("does not suggest reports for context or request-size overflow errors", () => {
+		const context = { suggestBugReport: vi.fn(), maybeShowInstallChangeWarning: vi.fn(() => false) };
+
+		maybeSuggestBugReport.call(context, errorMessage("413 Request Entity Too Large"));
+		maybeSuggestBugReport.call(context, errorMessage("prompt is too long: 210000 tokens > 200000 maximum"));
+		maybeSuggestBugReport.call(
+			context,
+			errorMessage(
+				'github-copilot API error (408): {"message":"Timed out reading request body. Try again, or use a smaller request size.","code":"user_request_timeout"}',
+			),
+		);
+
+		expect(context.suggestBugReport).not.toHaveBeenCalled();
+	});
+
 	test("suggests reports for unexpected errors", () => {
 		const context = { suggestBugReport: vi.fn(), maybeShowInstallChangeWarning: vi.fn(() => false) };
 

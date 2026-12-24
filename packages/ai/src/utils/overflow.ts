@@ -24,6 +24,7 @@ import type { AssistantMessage } from "../types.ts";
  * - LM Studio: "tokens to keep from the initial prompt is greater than the context length"
  * - GitHub Copilot: "prompt token count of X exceeds the limit of Y"
  * - GitHub Copilot: 'github-copilot API error (413): {"message":"failed to parse request","code":""}'
+ * - GitHub Copilot: 'github-copilot API error (408): {"message":"Timed out reading request body. Try again, or use a smaller request size.","code":"user_request_timeout"}'
  * - MiniMax: "invalid params, context window exceeds limit"
  * - Kimi For Coding: "Your request exceeded model token limit: X (requested: Y)"
  * - DS4: "Prompt has X tokens, but the configured context size is Y tokens"
@@ -37,11 +38,21 @@ import type { AssistantMessage } from "../types.ts";
  * - DashScope/Qwen: "Range of input length should be [1, X]" (HTTP 400 invalid_parameter_error)
  * - Ollama: Some deployments truncate silently, others return errors like "prompt too long; exceeded max context length by X tokens"
  */
+const REQUEST_SIZE_OVERFLOW_PATTERNS = [
+	/(?<![a-z0-9_])(?:request_too_large|request_body_too_large|user_request_timeout)(?![a-z0-9_])/i, // Anthropic, OpenAI-compatible, and GitHub Copilot request-size codes
+	/decoded body exceeds \d+ bytes/i, // OpenCode Go request byte-size limit, sent as HTTP 400
+	/body too large: \d+ bytes/i, // llama.cpp-family request byte-size limit
+	/exceeded limit on max bytes to request body/i, // Gateway/proxy request byte-size limit
+	/timed out reading request body|use a smaller request size/i, // GitHub Copilot HTTP 408 oversized body upload timeout
+	// HTTP 413 means request-size overflow regardless of provider or body text.
+	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
+	/^(?:[\w./-]+ API error \(413\):|413(?:\s|:|$))/i,
+];
+
 const OVERFLOW_PATTERNS = [
 	/prompt (?:is )?too long/i, // Anthropic and z.ai token overflow
 	/prompt exceeds max length/i, // z.ai CN endpoint token overflow
-	/(?<![a-z0-9_])request_too_large(?![a-z0-9_])/i, // Anthropic request byte-size error code, not a longer identifier
-	/decoded body exceeds \d+ bytes/i, // OpenCode Go request byte-size limit, sent as HTTP 400
+	...REQUEST_SIZE_OVERFLOW_PATTERNS,
 	/input is too long for requested model/i, // Amazon Bedrock
 	/exceeds the context window/i, // OpenAI (Completions & Responses API)
 	/exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))/i, // OpenAI-compatible proxies (LiteLLM)
@@ -65,9 +76,6 @@ const OVERFLOW_PATTERNS = [
 	/context[_ ]length[_ ]exceeded/i, // Generic fallback
 	/too many tokens/i, // Generic fallback
 	/token limit exceeded/i, // Generic fallback
-	// HTTP 413 means request-size overflow regardless of provider or body text.
-	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
-	/^(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i,
 ];
 
 const CEREBRAS_BODYLESS_OVERFLOW_PATTERN = /^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
@@ -178,6 +186,17 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 	}
 
 	return false;
+}
+
+/**
+ * Check whether a failed assistant message failed because the serialized HTTP request body
+ * exceeded a provider or gateway byte-size limit (as opposed to the model's token window).
+ */
+export function isRequestSizeOverflow(message: AssistantMessage): boolean {
+	const errorMessage = message.errorMessage;
+	if (message.stopReason !== "error" || !errorMessage) return false;
+	if (NON_OVERFLOW_PATTERNS.some((p) => p.test(errorMessage))) return false;
+	return REQUEST_SIZE_OVERFLOW_PATTERNS.some((p) => p.test(errorMessage));
 }
 
 /**
