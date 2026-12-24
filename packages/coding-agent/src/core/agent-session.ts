@@ -34,6 +34,7 @@ import {
 } from "@earendil-works/pi-agent-core";
 import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
 import type {
+	Api,
 	AssistantMessage,
 	AuthResult,
 	ImageContent,
@@ -123,10 +124,8 @@ import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import {
-	countMessagesImages,
 	countProjectedImageBytes,
 	estimateMessagesRequestBytes,
-	estimateProjectionRequestBytes,
 	planImageOmissionEdits,
 	REQUEST_BYTES_HARD_RATIO,
 	REQUEST_BYTES_TARGET_RATIO,
@@ -440,6 +439,8 @@ function getNextCycleIndex(
 	return direction === "forward" ? (currentIndex + 1) % length : (currentIndex - 1 + length) % length;
 }
 
+const MAX_IMAGE_OVERFLOW_RETRIES = 4;
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -471,6 +472,8 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _imageOverflowRetries = 0;
+	private _imageOverflowCeilingBytes: number | undefined = undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -890,6 +893,16 @@ export class AgentSession {
 		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
 	}
 
+	private _resetOverflowRecoveryState(): void {
+		this._overflowRecoveryAttempted = false;
+		this._imageOverflowRetries = 0;
+		this._imageOverflowCeilingBytes = undefined;
+	}
+
+	private _modelTransmitsImages(model: Pick<Model<Api>, "input">): boolean {
+		return !this.settingsManager.getBlockImages() && model.input.includes("image");
+	}
+
 	/** Append `context_edit` replacements omitting oldest projected images above `maxRetainedImageBytes`. */
 	private _pruneProjectedImages(
 		maxRetainedImageBytes: number,
@@ -908,16 +921,11 @@ export class AgentSession {
 	}
 
 	/** Omit older projected images when serialized context approaches `model.inputLimits.maxRequestBytes`. */
-	private _pruneImagesForModelRequestLimit(
-		model: Model<any>,
-		projection: SessionProjection = this.sessionManager.buildSessionProjection(),
-		incomingMessages: readonly AgentMessage[] = [],
-	): number {
+	private _pruneImagesForModelRequestLimit(model: Model<Api>, projection: SessionProjection): number {
 		const maxRequestBytes = model.inputLimits?.maxRequestBytes;
-		if (maxRequestBytes === undefined || maxRequestBytes <= 0) return 0;
-		const incomingBytes = incomingMessages.length > 0 ? estimateMessagesRequestBytes(incomingMessages, model) : 0;
+		if (maxRequestBytes === undefined || maxRequestBytes <= 0 || !this._modelTransmitsImages(model)) return 0;
 		const triggerBytes = Math.floor(maxRequestBytes * REQUEST_BYTES_TRIGGER_RATIO);
-		const estimatedBytes = estimateProjectionRequestBytes(projection, model) + incomingBytes;
+		const estimatedBytes = estimateMessagesRequestBytes(projection.messages, { model, blockImages: false });
 		if (estimatedBytes <= triggerBytes) return 0;
 
 		const { imageCount, imageBytes } = countProjectedImageBytes(projection);
@@ -925,11 +933,10 @@ export class AgentSession {
 
 		const nonImageBytes = Math.max(0, estimatedBytes - imageBytes);
 		const targetImageBytes = Math.max(0, Math.floor(maxRequestBytes * REQUEST_BYTES_TARGET_RATIO) - nonImageBytes);
-		const minRetainedImages = countMessagesImages(incomingMessages) > 0 ? 0 : 1;
-		let pruned = this._pruneProjectedImages(targetImageBytes, minRetainedImages, projection);
+		let pruned = this._pruneProjectedImages(targetImageBytes, 1, projection);
 		const postPruneProjection = pruned > 0 ? this.sessionManager.buildSessionProjection() : projection;
 		if (
-			estimateProjectionRequestBytes(postPruneProjection, model) + incomingBytes >
+			estimateMessagesRequestBytes(postPruneProjection.messages, { model, blockImages: false }) >
 			Math.floor(maxRequestBytes * REQUEST_BYTES_HARD_RATIO)
 		) {
 			pruned += this._pruneProjectedImages(targetImageBytes, 0, postPruneProjection);
@@ -937,18 +944,25 @@ export class AgentSession {
 		return pruned;
 	}
 
+	/** Whether non-image request bytes exceed `model.inputLimits.maxRequestBytes` trigger threshold. */
+	private _exceedsRequestByteThreshold(model: Model<Api>, projection: SessionProjection): boolean {
+		if (!this.settingsManager.getCompactionSettings(model).enabled) return false;
+		const maxRequestBytes = model.inputLimits?.maxRequestBytes;
+		if (maxRequestBytes === undefined || maxRequestBytes <= 0) return false;
+		if (this._modelTransmitsImages(model) && countProjectedImageBytes(projection).imageCount > 0) return false;
+		return (
+			estimateMessagesRequestBytes(projection.messages, {
+				model,
+				blockImages: this.settingsManager.getBlockImages(),
+			}) > Math.floor(maxRequestBytes * REQUEST_BYTES_TRIGGER_RATIO)
+		);
+	}
+
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
-	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
+	private _exceedsCompactionThreshold(model: Model<Api>, projection: SessionProjection): boolean {
 		const settings = this.settingsManager.getCompactionSettings(model);
 		if (!settings.enabled) return false;
-		const maxRequestBytes = model.inputLimits?.maxRequestBytes;
-		if (
-			maxRequestBytes !== undefined &&
-			countProjectedImageBytes(projection).imageCount === 0 &&
-			estimateProjectionRequestBytes(projection, model) > Math.floor(maxRequestBytes * REQUEST_BYTES_TRIGGER_RATIO)
-		) {
-			return true;
-		}
+		if (this._exceedsRequestByteThreshold(model, projection)) return true;
 		if (model.contextWindow <= 0) return false;
 		return shouldCompact(
 			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
@@ -979,36 +993,57 @@ export class AgentSession {
 		this.agent.prepareRequest = async (request, signal) => {
 			const failed = this._failedResponse;
 			this._failedResponse = undefined;
-			const prepare = async () => {
-				const projection = this.sessionManager.buildSessionProjection();
-				const canonicalContext = {
-					...request.context,
-					messages: projection.messages,
-					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
-					tools: this.agent.state.tools.slice(),
-				};
-				const previous = await previousPrepareRequest?.(
-					{
-						...request,
-						context: canonicalContext,
-						model: this.agent.state.model,
-						thinkingLevel: this.agent.state.thinkingLevel,
-					},
-					signal,
-				);
-				return { previous, context: previous?.context ?? canonicalContext, projection };
-			};
-			const activeModel = this.agent.state.model;
-			if (activeModel && !isVirtualModel(activeModel)) {
-				this._pruneImagesForModelRequestLimit(activeModel);
-			}
-			let { previous, context, projection } = await prepare();
+			const buildCanonicalContext = (nextProjection: SessionProjection): AgentContext => ({
+				...request.context,
+				messages: nextProjection.messages,
+				// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
+				tools: this.agent.state.tools.slice(),
+			});
+			let projection = this.sessionManager.buildSessionProjection();
+			const initialCanonicalContext = buildCanonicalContext(projection);
+			const previous = await previousPrepareRequest?.(
+				{
+					...request,
+					context: initialCanonicalContext,
+					model: this.agent.state.model,
+					thinkingLevel: this.agent.state.thinkingLevel,
+				},
+				signal,
+			);
+			const usesCanonicalContext = previous?.context === undefined || previous.context === initialCanonicalContext;
+			let context = previous?.context ?? initialCanonicalContext;
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) {
-				if (model && model !== activeModel && this._pruneImagesForModelRequestLimit(model, projection) > 0) {
-					({ previous, context, projection } = await prepare());
+
+			const enforceTargetModelLimits = async (
+				targetModel: Model<Api>,
+				includeTokenThreshold: boolean,
+			): Promise<void> => {
+				if (!usesCanonicalContext || signal?.aborted || this._agentRunAbortRequested) return;
+				let changed = false;
+				if (this._pruneImagesForModelRequestLimit(targetModel, projection) > 0) {
+					projection = this.sessionManager.buildSessionProjection();
+					changed = true;
 				}
+				if (signal?.aborted || this._agentRunAbortRequested) {
+					if (changed) context = buildCanonicalContext(projection);
+					return;
+				}
+				const needsCompaction = includeTokenThreshold
+					? this._exceedsCompactionThreshold(targetModel, projection)
+					: this._exceedsRequestByteThreshold(targetModel, projection);
+				if (needsCompaction) {
+					await this._runAutoCompaction("threshold", false);
+					projection = this.sessionManager.buildSessionProjection();
+					changed = true;
+				}
+				if (changed) {
+					context = buildCanonicalContext(projection);
+				}
+			};
+
+			if (!isVirtualModel(model)) {
+				if (model) await enforceTargetModelLimits(model, false);
 				return { ...previous, context, model, thinkingLevel };
 			}
 
@@ -1034,14 +1069,7 @@ export class AgentSession {
 			}
 			// The route stands: the router already decided this request. The state entry does not change
 			// the projection.
-			const prunedForRoute = this._pruneImagesForModelRequestLimit(route.model, projection) > 0;
-			if (prunedForRoute) projection = this.sessionManager.buildSessionProjection();
-			if (this._exceedsCompactionThreshold(route.model, projection)) {
-				await this._runAutoCompaction("threshold", false);
-				({ previous, context } = await prepare());
-			} else if (prunedForRoute) {
-				({ previous, context } = await prepare());
-			}
+			await enforceTargetModelLimits(route.model, true);
 			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
 		};
 	}
@@ -1323,7 +1351,7 @@ export class AgentSession {
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
-			this._overflowRecoveryAttempted = false;
+			this._resetOverflowRecoveryState();
 			const messageText = contentText(event.message.content, "");
 			// Check steering queue first
 			const steeringIndex = this._steeringMessages.indexOf(messageText);
@@ -1378,7 +1406,7 @@ export class AgentSession {
 				const assistantMsg = event.message as AssistantMessage;
 				this._lastAssistantMessage = assistantMsg;
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
-					this._overflowRecoveryAttempted = false;
+					this._resetOverflowRecoveryState();
 				}
 
 				// Reset retry counter immediately on successful assistant response
@@ -2224,9 +2252,6 @@ export class AgentSession {
 		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
 		this._runSystemPromptOptions = result.systemPromptOptions;
 		if (updateMessage) messages.unshift(updateMessage);
-		if (this.model && !isVirtualModel(this.model)) {
-			this._pruneImagesForModelRequestLimit(this.model, undefined, messages);
-		}
 		return messages;
 	}
 
@@ -3382,20 +3407,39 @@ export class AgentSession {
 				return await this._runAutoCompaction("overflow", false);
 			}
 
+			const projectedAssistantIndex =
+				assistantEntryId !== undefined
+					? currentProjection.entries.findIndex((entry) => entry.sourceEntry.id === assistantEntryId)
+					: -1;
+			const preResponseEndIndex =
+				projectedAssistantIndex >= 0 ? projectedAssistantIndex : currentProjection.entries.length;
+			const canPruneRequestImages =
+				requestSizeOverflow && messageModel !== undefined && this._modelTransmitsImages(messageModel);
+
 			if (this._overflowRecoveryAttempted) {
-				if (requestSizeOverflow) {
-					const { imageBytes } = countProjectedImageBytes(currentProjection);
+				if (
+					canPruneRequestImages &&
+					this._imageOverflowRetries < MAX_IMAGE_OVERFLOW_RETRIES &&
+					this._imageOverflowCeilingBytes !== undefined &&
+					this._imageOverflowCeilingBytes > 0
+				) {
+					const { imageBytes } = countProjectedImageBytes(currentProjection, preResponseEndIndex);
 					if (imageBytes > 0) {
+						const nextCeiling = Math.floor(Math.min(this._imageOverflowCeilingBytes, imageBytes) / 2);
 						this._omitRecoveryAttempt(assistantMessage);
-						if (this._pruneProjectedImages(Math.floor(imageBytes / 2)) > 0) {
+						if (this._pruneProjectedImages(nextCeiling) > 0) {
+							this._imageOverflowCeilingBytes = nextCeiling;
+							this._imageOverflowRetries++;
 							this._failedResponse = assistantMessage;
 							return true;
 						}
 					}
 				}
-				const errorMessage = contextOverflow
-					? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
-					: "Truncated response recovery failed after one compact-and-retry attempt.";
+				const errorMessage = !contextOverflow
+					? "Truncated response recovery failed after one compact-and-retry attempt."
+					: this._imageOverflowRetries > 0
+						? "Context overflow recovery failed after compacting or omitting images. Try reducing context, enabling images.blockImages, or switching to a model with a larger request limit."
+						: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
 				this._emit({
 					type: "compaction_end",
 					reason: "overflow",
@@ -3415,25 +3459,37 @@ export class AgentSession {
 			}
 
 			// Persistently omit the selected final attempt before post-run recovery compaction.
-			const imageBytesBefore = requestSizeOverflow ? countProjectedImageBytes(currentProjection).imageBytes : 0;
+			const preResponseImageBytes = canPruneRequestImages
+				? countProjectedImageBytes(currentProjection, preResponseEndIndex).imageBytes
+				: 0;
 			this._overflowRecoveryAttempted = true;
 			this._omitRecoveryAttempt(assistantMessage);
 			if (
-				requestSizeOverflow &&
-				imageBytesBefore > 0 &&
+				canPruneRequestImages &&
+				preResponseImageBytes > 0 &&
 				!prepareCompaction(this.sessionManager.getBranch(), settings)
 			) {
-				if (this._pruneProjectedImages(Math.floor(imageBytesBefore / 2)) > 0) {
+				const nextCeiling = Math.floor(preResponseImageBytes / 2);
+				if (this._pruneProjectedImages(nextCeiling) > 0) {
+					this._imageOverflowCeilingBytes = nextCeiling;
+					this._imageOverflowRetries = 1;
 					this._failedResponse = assistantMessage;
 					return true;
 				}
 				return false;
 			}
 			const retry = await this._runAutoCompaction("overflow", willRetry);
-			if (retry && requestSizeOverflow && imageBytesBefore > 0 && !this._agentRunAbortRequested) {
-				const halfImageBytes = Math.floor(imageBytesBefore / 2);
-				if (countProjectedImageBytes(this.sessionManager.buildSessionProjection()).imageBytes > halfImageBytes) {
+			if (retry && canPruneRequestImages && preResponseImageBytes > 0 && !this._agentRunAbortRequested) {
+				const halfImageBytes = Math.floor(preResponseImageBytes / 2);
+				const postCompactionImageBytes = countProjectedImageBytes(
+					this.sessionManager.buildSessionProjection(),
+				).imageBytes;
+				if (postCompactionImageBytes > halfImageBytes) {
 					this._pruneProjectedImages(halfImageBytes);
+					this._imageOverflowCeilingBytes = halfImageBytes;
+					this._imageOverflowRetries = 1;
+				} else if (postCompactionImageBytes > 0) {
+					this._imageOverflowCeilingBytes = postCompactionImageBytes;
 				}
 			}
 			if (retry) this._failedResponse = assistantMessage;

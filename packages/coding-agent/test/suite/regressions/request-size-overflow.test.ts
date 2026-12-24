@@ -433,4 +433,295 @@ describe("Request-size overflow recovery", () => {
 			errorMessage: expect.stringContaining("Context overflow recovery failed"),
 		});
 	});
+
+	it("terminates without looping when a turn_end extension appends an image on each persistent 413", async () => {
+		const harness = await createHarness({
+			provider: "github-copilot",
+			models: [{ id: "faux-copilot", contextWindow: 1_000_000 }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("turn_end", () => ({
+						entries: [
+							{
+								type: "custom_message",
+								customType: "error-screenshot",
+								content: [{ type: "image", mimeType: "image/png", data: "H".repeat(64 * 1024) }],
+								display: false,
+							},
+						],
+					}));
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: "Earlier conversation to summarize",
+			timestamp: Date.now() - 6_000,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("Earlier answer", { timestamp: Date.now() - 5_500 }),
+			provider: "github-copilot",
+			api: harness.getModel().api,
+			model: "faux-copilot",
+		});
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: `Recent text history: ${"x".repeat(90_000)}`,
+			timestamp: Date.now() - 5_000,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("Noted", { timestamp: Date.now() - 4_000 }),
+			provider: "github-copilot",
+			api: harness.getModel().api,
+			model: "faux-copilot",
+		});
+		harness.session.refreshContext();
+
+		let seq = 1;
+		harness.setResponses([
+			() =>
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: COPILOT_CHAT_413,
+					timestamp: Date.now() + seq++ * 10_000,
+				}),
+			() => fauxAssistantMessage("Summary of old text."),
+			() =>
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: COPILOT_CHAT_413,
+					timestamp: Date.now() + seq++ * 10_000,
+				}),
+		]);
+
+		await harness.session.prompt("Continue");
+
+		// Pre-response context had zero images, so injected post-turn images must not drive an infinite loop.
+		expect(harness.faux.state.callCount).toBe(3);
+	});
+
+	it("preserves token-overflow recovery on an over-budget prompt that underwent proactive image omission", async () => {
+		const harness = await createHarness({
+			provider: "github-copilot",
+			models: [
+				{
+					id: "faux-capped",
+					contextWindow: 1_000_000,
+					inputLimits: { maxRequestBytes: 5 * 1024 * 1024 },
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		const largeImg: ImageContent = {
+			type: "image",
+			mimeType: "image/png",
+			data: "J".repeat(2_300_000),
+		};
+		harness.setResponses([
+			() => {
+				throw new Error("Your input exceeds the context window of this model");
+			},
+			() => fauxAssistantMessage("Summarized over-budget initial prompt."),
+			() => fauxAssistantMessage("Recovered after proactive image omission and token overflow"),
+		]);
+
+		await harness.session.prompt(`Large prompt: ${"x".repeat(85_000)}`, {
+			images: [largeImg, largeImg],
+		});
+
+		expect(harness.faux.state.callCount).toBe(3);
+		expect(harness.session.getLastAssistantText()).toBe(
+			"Recovered after proactive image omission and token overflow",
+		);
+	});
+
+	it("does not omit stored images when images.blockImages is enabled or the model is text-only", async () => {
+		const harness = await createHarness({
+			provider: "github-copilot",
+			settings: { images: { blockImages: true } },
+			models: [
+				{
+					id: "gemini-4-carbon",
+					contextWindow: 1_048_576,
+					inputLimits: { maxRequestBytes: 100 * 1024 },
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "Blocked image" },
+				{ type: "image", mimeType: "image/png", data: "K".repeat(200 * 1024) },
+			],
+			timestamp: Date.now() - 1_000,
+		});
+		harness.session.refreshContext();
+		harness.setResponses([fauxAssistantMessage("Answered with blockImages on")]);
+
+		await harness.session.prompt("Hello");
+
+		const edits = harness.sessionManager.getEntries().filter((e) => e.type === "context_edit");
+		expect(edits).toEqual([]);
+	});
+
+	it("evaluates maxRequestBytes against the model chosen by prepareRequest without calling the hook twice", async () => {
+		const harness = await createHarness({
+			provider: "github-copilot",
+			models: [
+				{
+					id: "small-cap",
+					contextWindow: 1_000_000,
+					inputLimits: { maxRequestBytes: 5 * 1024 * 1024 },
+				},
+				{
+					id: "large-cap",
+					contextWindow: 1_000_000,
+					inputLimits: { maxRequestBytes: 32 * 1024 * 1024 },
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		const largeModel = harness.faux.models.find((m) => m.id === "large-cap")!;
+		const smallModel = harness.faux.models.find((m) => m.id === "small-cap")!;
+		let targetModel = largeModel;
+		let hookCalls = 0;
+		const existingPrepare = harness.session.agent.prepareRequest!;
+		// Install an inner hook before AgentSession's wrapper by wrapping via a fresh harness-level hook check:
+		// simulate redirecting small-cap -> large-cap first, then large-cap -> small-cap.
+		const sessionWithRebuild = harness.session as unknown as { _installAgentRequestProjection(): void };
+		harness.session.agent.prepareRequest = async (req) => {
+			hookCalls++;
+			return { context: req.context, model: targetModel, thinkingLevel: req.thinkingLevel };
+		};
+		sessionWithRebuild._installAgentRequestProjection();
+		void existingPrepare;
+
+		const imageChunk = "M".repeat(2_300_000);
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "3 images = 6.9 MiB" },
+				{ type: "image", mimeType: "image/png", data: `1${imageChunk}` },
+				{ type: "image", mimeType: "image/png", data: `2${imageChunk}` },
+				{ type: "image", mimeType: "image/png", data: `3${imageChunk}` },
+			],
+			timestamp: Date.now() - 2_000,
+		});
+		harness.session.refreshContext();
+
+		harness.setResponses([
+			(context) => {
+				// Redirected to 32 MiB model: all 3 images remain intact.
+				expect(Buffer.byteLength(JSON.stringify(context))).toBeGreaterThan(6 * 1024 * 1024);
+				return fauxAssistantMessage("Kept for large-cap");
+			},
+			(context) => {
+				// Redirected to 5 MiB model: pruned below 5 MiB while calling the hook only once for this request.
+				expect(Buffer.byteLength(JSON.stringify(context))).toBeLessThan(5 * 1024 * 1024);
+				return fauxAssistantMessage("Pruned for small-cap");
+			},
+		]);
+
+		await harness.session.prompt("First request");
+		expect(hookCalls).toBe(1);
+
+		targetModel = smallModel;
+		await harness.session.prompt("Second request");
+		expect(hookCalls).toBe(2);
+	});
+
+	it("proactively compacts a resumed text-only session exceeding maxRequestBytes on the first prompt", async () => {
+		const maxRequestBytes = 150 * 1024;
+		const harness = await createHarness({
+			provider: "github-copilot",
+			models: [
+				{
+					id: "gemini-4-carbon",
+					contextWindow: 1_048_576,
+					inputLimits: { maxRequestBytes },
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		const model = harness.getModel();
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: `Older text history: ${"T".repeat(100 * 1024)}`,
+			timestamp: Date.now() - 6_000,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("Acknowledged older text", { timestamp: Date.now() - 5_000 }),
+			provider: model.provider,
+			api: model.api,
+			model: model.id,
+		});
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: `Recent notes: ${"R".repeat(85 * 1024)}`,
+			timestamp: Date.now() - 4_000,
+		});
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage("Acknowledged recent notes", { timestamp: Date.now() - 3_000 }),
+			provider: model.provider,
+			api: model.api,
+			model: model.id,
+		});
+		harness.session.refreshContext();
+
+		harness.setResponses([
+			() => fauxAssistantMessage("Summary of large text history."),
+			(context) => {
+				expect(Buffer.byteLength(JSON.stringify(context))).toBeLessThan(maxRequestBytes);
+				return fauxAssistantMessage("Answered within byte cap");
+			},
+		]);
+
+		await harness.session.prompt("Next question");
+
+		expect(harness.eventsOfType("compaction_start")).toEqual([{ type: "compaction_start", reason: "threshold" }]);
+		expect(harness.session.getLastAssistantText()).toBe("Answered within byte cap");
+	});
+
+	it("does not commit image omissions when the prompt is aborted during before_agent_start", async () => {
+		const harness = await createHarness({
+			provider: "github-copilot",
+			models: [
+				{
+					id: "gemini-4-carbon",
+					contextWindow: 1_048_576,
+					inputLimits: { maxRequestBytes: 5 * 1024 * 1024 },
+				},
+			],
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", () => {
+						void harness.session.abort();
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		harness.sessionManager.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "Existing screenshots" },
+				{ type: "image", mimeType: "image/png", data: "N".repeat(2_500_000) },
+				{ type: "image", mimeType: "image/png", data: "P".repeat(2_500_000) },
+			],
+			timestamp: Date.now() - 2_000,
+		});
+		harness.session.refreshContext();
+
+		await harness.session.prompt("Cancelled prompt");
+
+		const edits = harness.sessionManager.getEntries().filter((e) => e.type === "context_edit");
+		expect(edits).toEqual([]);
+	});
 });

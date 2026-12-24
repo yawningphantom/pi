@@ -8,6 +8,13 @@ import {
 	type Model,
 	type TextContent,
 } from "@earendil-works/pi-ai";
+import {
+	BRANCH_SUMMARY_PREFIX,
+	BRANCH_SUMMARY_SUFFIX,
+	bashExecutionToText,
+	COMPACTION_SUMMARY_PREFIX,
+	COMPACTION_SUMMARY_SUFFIX,
+} from "./messages.ts";
 import type { ContextEditableContent, SessionProjection } from "./session-manager.ts";
 
 export const IMAGE_OMITTED_FOR_REQUEST_SIZE_PLACEHOLDER = "[Image omitted to fit provider request size limit]";
@@ -16,51 +23,46 @@ export const REQUEST_BYTES_TRIGGER_RATIO = 0.85;
 export const REQUEST_BYTES_HARD_RATIO = 0.95;
 export const REQUEST_BYTES_TARGET_RATIO = 0.5;
 
-export interface ProjectedImageEdit {
+export interface RequestByteEstimateOptions {
+	model?: Pick<Model<Api>, "provider" | "api" | "id" | "input">;
+	blockImages?: boolean;
+}
+
+interface ProjectedImageEdit {
 	targetId: string;
 	replacement: { content: ContextEditableContent };
 }
 
-/** Estimate serialized HTTP request body size in bytes for `messages` when sent to `activeModel`. */
+/** Estimate serialized HTTP request body size in bytes for `messages` under `options`. */
 export function estimateMessagesRequestBytes(
 	messages: readonly AgentMessage[],
-	activeModel?: Pick<Model<Api>, "provider" | "id">,
+	options?: RequestByteEstimateOptions,
 ): number {
+	const imagesTransmitted =
+		options?.blockImages !== true && (options?.model ? options.model.input.includes("image") : true);
 	const currentSystem = getCurrentSystemMessage(messages);
-	let bytes = currentSystem ? estimateMessageRequestBytes(currentSystem, activeModel) : 0;
+	let bytes = currentSystem ? estimateMessageRequestBytes(currentSystem, options?.model, imagesTransmitted) : 0;
 	for (const message of messages) {
-		if (message.role !== "system") bytes += estimateMessageRequestBytes(message, activeModel);
+		if (message.role !== "system") {
+			bytes += estimateMessageRequestBytes(message, options?.model, imagesTransmitted);
+		}
 	}
 	return bytes;
 }
 
-/** Estimate serialized HTTP request body size in bytes for `projection` when sent to `activeModel`. */
-export function estimateProjectionRequestBytes(
+/**
+ * Count editable projected `ImageContent` blocks and their total base64 payload bytes.
+ * When `endIndex` is given, only `projection.entries.slice(0, endIndex)` are counted.
+ */
+export function countProjectedImageBytes(
 	projection: SessionProjection,
-	activeModel?: Pick<Model<Api>, "provider" | "id">,
-): number {
-	return estimateMessagesRequestBytes(projection.messages, activeModel);
-}
-
-/** Count `ImageContent` blocks in `messages`. */
-export function countMessagesImages(messages: readonly AgentMessage[]): number {
-	let count = 0;
-	for (const message of messages) {
-		if (message.role !== "user" && message.role !== "toolResult" && message.role !== "custom") continue;
-		if (typeof message.content === "string") continue;
-		for (const block of message.content) {
-			if (block.type === "image") count++;
-		}
-	}
-	return count;
-}
-
-/** Count projected `ImageContent` blocks and their total base64 payload bytes across editable entries. */
-export function countProjectedImageBytes(projection: SessionProjection): { imageCount: number; imageBytes: number } {
+	endIndex = projection.entries.length,
+): { imageCount: number; imageBytes: number } {
 	let imageCount = 0;
 	let imageBytes = 0;
-	for (const entry of projection.entries) {
-		const content = editableImageBlocks(entry);
+	const limit = Math.min(endIndex, projection.entries.length);
+	for (let i = 0; i < limit; i++) {
+		const content = editableImageBlocks(projection.entries[i]);
 		if (!content) continue;
 		for (const block of content) {
 			if (block.type === "image") {
@@ -73,9 +75,9 @@ export function countProjectedImageBytes(projection: SessionProjection): { image
 }
 
 /**
- * Plan append-only `context_edit` replacements that replace the oldest projected `ImageContent`
- * blocks with text placeholders until retained image base64 bytes are at most `maxRetainedImageBytes`,
- * leaving at least `minRetainedImages` newest image blocks untouched.
+ * Plan append-only `context_edit` replacements that replace the oldest editable projected
+ * `ImageContent` blocks with text placeholders until retained image base64 bytes are at most
+ * `maxRetainedImageBytes`, leaving at least `minRetainedImages` newest image blocks untouched.
  */
 export function planImageOmissionEdits(
 	projection: SessionProjection,
@@ -123,13 +125,39 @@ export function planImageOmissionEdits(
 	return { edits, prunedImages };
 }
 
-function estimateJsonBytes(value: unknown): number {
-	if (typeof value === "string") return Buffer.byteLength(value, "utf8") + 2;
+function estimateJsonStringBytes(text: string): number {
+	let extra = 2;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (
+			code === 0x22 ||
+			code === 0x5c ||
+			code === 0x08 ||
+			code === 0x09 ||
+			code === 0x0a ||
+			code === 0x0c ||
+			code === 0x0d
+		) {
+			extra += 1;
+		} else if (code < 0x20) {
+			extra += 5;
+		}
+	}
+	return Buffer.byteLength(text, "utf8") + extra;
+}
+
+function estimateJsonBytes(value: unknown, extraStringEscapePass = false): number {
+	if (typeof value === "string") {
+		const once = estimateJsonStringBytes(value);
+		// OpenAI-family APIs serialize tool arguments as a JSON string inside the outer JSON body,
+		// so each escape sequence in a string value expands a second time.
+		return extraStringEscapePass ? once + (once - Buffer.byteLength(value, "utf8")) : once;
+	}
 	if (typeof value === "number" || typeof value === "boolean") return 8;
 	if (value === null || value === undefined) return 4;
 	if (Array.isArray(value)) {
 		let bytes = 2;
-		for (const item of value) bytes += estimateJsonBytes(item) + 1;
+		for (const item of value) bytes += estimateJsonBytes(item, extraStringEscapePass) + 1;
 		return bytes;
 	}
 	if (typeof value === "object") {
@@ -138,39 +166,59 @@ function estimateJsonBytes(value: unknown): number {
 		for (const key in record) {
 			if (!Object.hasOwn(record, key)) continue;
 			const entry = record[key];
-			if (entry !== undefined) bytes += Buffer.byteLength(key, "utf8") + 4 + estimateJsonBytes(entry);
+			if (entry !== undefined) {
+				bytes += estimateJsonStringBytes(key) + 3 + estimateJsonBytes(entry, extraStringEscapePass);
+			}
 		}
 		return bytes;
 	}
 	return 0;
 }
 
-function estimateTextOrImageContentBytes(content: string | readonly (TextContent | ImageContent)[]): number {
-	if (typeof content === "string") return Buffer.byteLength(content, "utf8");
+function estimateTextOrImageContentBytes(
+	content: string | readonly (TextContent | ImageContent)[],
+	imagesTransmitted: boolean,
+): number {
+	if (typeof content === "string") return estimateJsonStringBytes(content);
 	let bytes = 0;
 	for (const block of content) {
 		bytes += 48;
 		switch (block.type) {
 			case "text":
-				bytes += Buffer.byteLength(block.text, "utf8");
+				bytes += estimateJsonStringBytes(block.text);
 				break;
 			case "image":
-				// Base64 is ASCII, so string length equals UTF-8 byte length without scanning.
-				bytes += block.data.length + block.mimeType.length;
+				// Base64 is ASCII with no characters requiring JSON escaping.
+				// When images are blocked or the model is text-only, providers receive a short text placeholder instead.
+				bytes += imagesTransmitted ? block.data.length + block.mimeType.length : 48;
 				break;
 		}
 	}
 	return bytes;
 }
 
-function estimateMessageRequestBytes(message: AgentMessage, activeModel?: Pick<Model<Api>, "provider" | "id">): number {
+function doubleEncodesToolArguments(api: Api | undefined): boolean {
+	return (
+		api === "openai-completions" ||
+		api === "openai-responses" ||
+		api === "azure-openai-responses" ||
+		api === "openai-codex-responses" ||
+		api === "mistral-conversations"
+	);
+}
+
+function estimateMessageRequestBytes(
+	message: AgentMessage,
+	activeModel: Pick<Model<Api>, "provider" | "api" | "id" | "input"> | undefined,
+	imagesTransmitted: boolean,
+): number {
 	let bytes = 64;
 	switch (message.role) {
 		case "system": {
-			bytes += estimateTextOrImageContentBytes(message.content);
+			bytes += estimateTextOrImageContentBytes(message.content, imagesTransmitted);
 			if (message.sections) {
 				for (const section of Object.values(message.sections)) {
-					if (section) bytes += Buffer.byteLength(section, "utf8");
+					if (section) bytes += estimateJsonStringBytes(section);
 				}
 			}
 			if (message.toolsAdded) bytes += estimateJsonBytes(message.toolsAdded);
@@ -179,26 +227,30 @@ function estimateMessageRequestBytes(message: AgentMessage, activeModel?: Pick<M
 		case "user":
 		case "custom":
 		case "toolResult":
-			return bytes + estimateTextOrImageContentBytes(message.content);
+			return bytes + estimateTextOrImageContentBytes(message.content, imagesTransmitted);
 		case "assistant": {
+			// Incomplete error/aborted turns are dropped by transformMessages before serialization.
+			if (message.stopReason === "error" || message.stopReason === "aborted") return 0;
+			const sameModel =
+				!activeModel ||
+				(message.provider === activeModel.provider &&
+					message.api === activeModel.api &&
+					message.model === activeModel.id);
+			const nestedArgsEscaped = doubleEncodesToolArguments(activeModel?.api ?? message.api);
 			for (const block of message.content) {
 				bytes += 48;
 				switch (block.type) {
 					case "text":
-						bytes += Buffer.byteLength(block.text, "utf8");
+						bytes += estimateJsonStringBytes(block.text);
 						break;
 					case "thinking":
-						bytes += Buffer.byteLength(block.thinking, "utf8");
-						// Cross-model reasoning signatures are stripped before serialization.
-						if (
-							block.thinkingSignature &&
-							(!activeModel || (message.provider === activeModel.provider && message.model === activeModel.id))
-						) {
-							bytes += Buffer.byteLength(block.thinkingSignature, "utf8");
-						}
+						// Cross-model thinking blocks are dropped in full by transformMessages.
+						if (!sameModel) break;
+						bytes += estimateJsonStringBytes(block.thinking);
+						if (block.thinkingSignature) bytes += estimateJsonStringBytes(block.thinkingSignature);
 						break;
 					case "toolCall":
-						bytes += block.id.length + block.name.length + estimateJsonBytes(block.arguments);
+						bytes += block.id.length + block.name.length + estimateJsonBytes(block.arguments, nestedArgsEscaped);
 						break;
 				}
 			}
@@ -206,10 +258,21 @@ function estimateMessageRequestBytes(message: AgentMessage, activeModel?: Pick<M
 		}
 		case "bashExecution":
 			if (message.excludeFromContext) return 0;
-			return bytes + Buffer.byteLength(message.command, "utf8") + Buffer.byteLength(message.output, "utf8");
+			return bytes + estimateJsonStringBytes(bashExecutionToText(message));
 		case "branchSummary":
+			return (
+				bytes +
+				BRANCH_SUMMARY_PREFIX.length +
+				BRANCH_SUMMARY_SUFFIX.length +
+				estimateJsonStringBytes(message.summary)
+			);
 		case "compactionSummary":
-			return bytes + Buffer.byteLength(message.summary, "utf8");
+			return (
+				bytes +
+				COMPACTION_SUMMARY_PREFIX.length +
+				COMPACTION_SUMMARY_SUFFIX.length +
+				estimateJsonStringBytes(message.summary)
+			);
 	}
 	return 0;
 }
@@ -217,9 +280,13 @@ function estimateMessageRequestBytes(message: AgentMessage, activeModel?: Pick<M
 function editableImageBlocks(
 	entry: SessionProjection["entries"][number],
 ): readonly (TextContent | ImageContent)[] | undefined {
-	const sourceType = entry.sourceEntry.type;
-	if (sourceType !== "message" && sourceType !== "custom_message") return undefined;
-	if (entry.messages.length !== 1) return undefined;
+	const { sourceEntry } = entry;
+	// Match SessionManager.appendContextEdit's exact target rule so planned edits never throw.
+	const editable =
+		sourceEntry.type === "custom_message" ||
+		(sourceEntry.type === "message" &&
+			(sourceEntry.message.role === "user" || sourceEntry.message.role === "toolResult"));
+	if (!editable || entry.messages.length !== 1) return undefined;
 	const message = entry.messages[0];
 	if (message.role !== "user" && message.role !== "toolResult" && message.role !== "custom") return undefined;
 	if (typeof message.content === "string") return undefined;

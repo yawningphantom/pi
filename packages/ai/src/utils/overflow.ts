@@ -43,10 +43,10 @@ const REQUEST_SIZE_OVERFLOW_PATTERNS = [
 	/decoded body exceeds \d+ bytes/i, // OpenCode Go request byte-size limit, sent as HTTP 400
 	/body too large: \d+ bytes/i, // llama.cpp-family request byte-size limit
 	/exceeded limit on max bytes to request body/i, // Gateway/proxy request byte-size limit
-	/timed out reading request body|use a smaller request size/i, // GitHub Copilot HTTP 408 oversized body upload timeout
+	/\buse a smaller request size\b/i, // GitHub Copilot HTTP 408 oversized body upload guidance
 	// HTTP 413 means request-size overflow regardless of provider or body text.
 	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
-	/^(?:[\w./-]+ API error \(413\):|413(?:\s|:|$))/i,
+	/^(?:[\w ./-]+ API error \(413\):|413(?:\s|:|$))/i,
 ];
 
 const OVERFLOW_PATTERNS = [

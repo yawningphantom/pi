@@ -44,15 +44,19 @@ describe("provider request retries", () => {
 			new Error(
 				'408 {"message":"Timed out reading request body. Try again, or use a smaller request size.","code":"user_request_timeout"}',
 			),
-			{ status: 408, headers: new Headers() },
+			{ status: 408, headers: new Headers({ "x-should-retry": "true" }) },
 		);
 		const nonRetried = vi.fn<() => Promise<string>>().mockRejectedValue(bodySizeError);
 		await expect(retryProviderRequest(nonRetried, { maxRetries: 2 })).rejects.toBe(bodySizeError);
 		expect(nonRetried).toHaveBeenCalledTimes(1);
 
+		const genericBodyTimeout = Object.assign(new Error("408 Timed out reading request body"), {
+			status: 408,
+			headers: new Headers({ "retry-after-ms": "0" }),
+		});
 		const generic408 = vi
 			.fn<() => Promise<string>>()
-			.mockRejectedValueOnce(providerError(408, { "retry-after-ms": "0" }))
+			.mockRejectedValueOnce(genericBodyTimeout)
 			.mockResolvedValue("ok");
 		const result = retryProviderRequest(generic408, { maxRetries: 1 });
 		await vi.advanceTimersByTimeAsync(0);

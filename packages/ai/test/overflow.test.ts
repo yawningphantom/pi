@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AssistantMessage } from "../src/types.ts";
 import { isContextOverflow, isRecoverableLength, isRequestSizeOverflow } from "../src/utils/overflow.ts";
+import { isRetryableAssistantError } from "../src/utils/retry.ts";
 
 function createErrorMessage(errorMessage: string, provider = "ollama"): AssistantMessage {
 	return {
@@ -34,8 +35,10 @@ describe("isContextOverflow", () => {
 	// non-Copilot string cover both branches of the regex; the bare forms cover the raw SDK output.
 	it.each([
 		'github-copilot API error (413): {"message":"failed to parse request","code":""}', // formatProviderError prefix
+		"Azure OpenAI API error (413): Request Entity Too Large", // spaced provider prefix
 		"custom-provider API error (413): Payload Too Large", // any provider, not just Copilot
 		"company.copilot API error (413): Request Entity Too Large", // dotted custom provider ID
+		"company/copilot API error (413): Request Entity Too Large", // slashed custom provider ID
 		"413 Request Entity Too Large", // gateway/ingress plain-text 413
 		'413 {"error":{"message":"failed to parse request","code":""}}', // raw SDK error
 		'413: {"code":"plugin_request_too_large","message":"request too large"}', // status alone indicates overflow
@@ -268,7 +271,7 @@ describe("isContextOverflow", () => {
 		expect(isContextOverflow(message, 200000)).toBe(false);
 	});
 
-	it("distinguishes request byte-size overflow from token-window overflow", () => {
+	it("distinguishes request byte-size overflow from token-window overflow and generic 408 timeouts", () => {
 		expect(isRequestSizeOverflow(createErrorMessage("prompt is too long: 213462 tokens > 200000 maximum"))).toBe(
 			false,
 		);
@@ -277,5 +280,16 @@ describe("isContextOverflow", () => {
 		);
 		expect(isRequestSizeOverflow(createErrorMessage("400 status code (no body)", "cerebras"))).toBe(false);
 		expect(isRequestSizeOverflow(createErrorMessage("413 status code (no body)", "cerebras"))).toBe(true);
+
+		const generic408 = createErrorMessage("408 Timed out reading request body");
+		expect(isContextOverflow(generic408)).toBe(false);
+		expect(isRequestSizeOverflow(generic408)).toBe(false);
+		expect(isRetryableAssistantError(generic408)).toBe(true);
+
+		const copilotBody408 = createErrorMessage(
+			'github-copilot API error (408): {"message":"Timed out reading request body. Try again, or use a smaller request size.","code":"user_request_timeout"}',
+			"github-copilot",
+		);
+		expect(isRetryableAssistantError(copilotBody408)).toBe(false);
 	});
 });

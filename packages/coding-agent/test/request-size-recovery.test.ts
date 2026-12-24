@@ -1,26 +1,37 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import {
 	countProjectedImageBytes,
 	estimateMessagesRequestBytes,
-	estimateProjectionRequestBytes,
 	IMAGE_OMITTED_FOR_REQUEST_SIZE_PLACEHOLDER,
 	planImageOmissionEdits,
 } from "../src/core/request-size-recovery.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 
 describe("request-size-recovery", () => {
-	it("folds system patches and excludes cross-model thinking signatures in byte estimates", () => {
+	it("folds system patches and excludes cross-model thinking and failed assistant turns", () => {
 		const sameModelAssistant = {
-			...fauxAssistantMessage([{ type: "thinking", thinking: "step", thinkingSignature: "S".repeat(10_000) }]),
+			...fauxAssistantMessage([
+				{ type: "thinking", thinking: "T".repeat(2_000), thinkingSignature: "S".repeat(8_000) },
+			]),
 			provider: "github-copilot",
+			api: "openai-completions" as const,
 			model: "gemini-4-carbon",
 		};
 		const otherModelAssistant = {
-			...fauxAssistantMessage([{ type: "thinking", thinking: "step", thinkingSignature: "O".repeat(20_000) }]),
+			...fauxAssistantMessage([
+				{ type: "thinking", thinking: "X".repeat(30_000), thinkingSignature: "O".repeat(20_000) },
+			]),
 			provider: "github-copilot",
+			api: "openai-responses" as const,
 			model: "gpt-6.3-astra",
+		};
+		const erroredAssistant = {
+			...fauxAssistantMessage("E".repeat(25_000), { stopReason: "error", errorMessage: "failed" }),
+			provider: "github-copilot",
+			api: "openai-completions" as const,
+			model: "gemini-4-carbon",
 		};
 		const messages: AgentMessage[] = [
 			{
@@ -37,28 +48,90 @@ describe("request-size-recovery", () => {
 			},
 			sameModelAssistant,
 			otherModelAssistant,
+			erroredAssistant,
 		];
 
 		const estimate = estimateMessagesRequestBytes(messages, {
-			provider: "github-copilot",
-			id: "gemini-4-carbon",
+			model: {
+				provider: "github-copilot",
+				api: "openai-completions",
+				id: "gemini-4-carbon",
+				input: ["text", "image"],
+			},
 		});
-		// Section "a" (4k) + same-model signature (10k) = ~14k; removed section "b" (4k) and cross-model signature (20k) are excluded.
+		// Section "a" (4k) + same-model thinking+signature (10k) = ~14k; removed section "b", cross-model thinking, and error turn are excluded.
 		expect(estimate).toBeGreaterThan(14_000);
 		expect(estimate).toBeLessThan(16_000);
 	});
 
-	it("omits oldest images across entries while respecting minRetainedImages and tiny leading images", () => {
-		const manager = SessionManager.inMemory();
-		const firstId = manager.appendMessage({
+	it("excludes image bytes when blockImages is enabled or the model is text-only, and accounts for JSON escaping", () => {
+		const imageMessage: AgentMessage = {
 			role: "user",
 			content: [
+				{ type: "text", text: "\\".repeat(2_000) },
+				{ type: "image", mimeType: "image/png", data: "I".repeat(50_000) },
+			],
+			timestamp: 1,
+		};
+		const toolCallAssistant = {
+			...fauxAssistantMessage(fauxToolCall("write", { content: "\\".repeat(2_000) })),
+			provider: "github-copilot",
+			api: "openai-completions" as const,
+			model: "gemini-4-carbon",
+		};
+
+		const visionEstimate = estimateMessagesRequestBytes([imageMessage, toolCallAssistant], {
+			model: {
+				provider: "github-copilot",
+				api: "openai-completions",
+				id: "gemini-4-carbon",
+				input: ["text", "image"],
+			},
+		});
+		const blockedEstimate = estimateMessagesRequestBytes([imageMessage, toolCallAssistant], {
+			model: {
+				provider: "github-copilot",
+				api: "openai-completions",
+				id: "gemini-4-carbon",
+				input: ["text", "image"],
+			},
+			blockImages: true,
+		});
+		const textOnlyEstimate = estimateMessagesRequestBytes([imageMessage, toolCallAssistant], {
+			model: {
+				provider: "github-copilot",
+				api: "openai-completions",
+				id: "text-only-model",
+				input: ["text"],
+			},
+		});
+
+		expect(visionEstimate).toBeGreaterThan(60_000);
+		// 2k backslashes -> 4k escaped in user text + 6k double-escaped in OpenAI tool arguments (~10k total), without the 50k image.
+		expect(blockedEstimate).toBeGreaterThan(10_000);
+		expect(blockedEstimate).toBeLessThan(13_000);
+		expect(textOnlyEstimate).toBe(blockedEstimate);
+	});
+
+	it("omits oldest editable images while skipping non-editable legacy message/custom entries", () => {
+		const manager = SessionManager.inMemory();
+		// Legacy message entry with role "custom" is not accepted by appendContextEdit and must be skipped.
+		manager.appendMessage({
+			role: "custom",
+			customType: "legacy-hook",
+			content: [{ type: "image", mimeType: "image/png", data: "L".repeat(5_000) }],
+			display: true,
+			timestamp: 0,
+		});
+		const customEntryId = manager.appendCustomMessageEntry(
+			"extension-shot",
+			[
 				{ type: "text", text: "tiny icon" },
 				{ type: "image", mimeType: "image/png", data: "x".repeat(100) },
 			],
-			timestamp: 1,
-		});
-		const secondId = manager.appendMessage({
+			true,
+		);
+		const toolEntryId = manager.appendMessage({
 			role: "toolResult",
 			toolCallId: "call-1",
 			toolName: "read",
@@ -74,11 +147,9 @@ describe("request-size-recovery", () => {
 		const before = manager.buildSessionProjection();
 		expect(countProjectedImageBytes(before)).toEqual({ imageCount: 3, imageBytes: 8_100 });
 
-		// Budget 4,050 bytes: omitting only the 100-byte icon leaves 8,000 > 4,050, so the first 4,000-byte image
-		// must also be omitted while the newest 4,000-byte image is kept.
 		const planned = planImageOmissionEdits(before, 4_050, 1);
 		expect(planned.prunedImages).toBe(2);
-		expect(planned.edits.map((edit) => edit.targetId)).toEqual([firstId, secondId]);
+		expect(planned.edits.map((edit) => edit.targetId)).toEqual([customEntryId, toolEntryId]);
 
 		for (const edit of planned.edits) {
 			manager.appendContextEdit(edit.targetId, edit.replacement);
@@ -86,9 +157,7 @@ describe("request-size-recovery", () => {
 		const after = manager.buildSessionProjection();
 		expect(countProjectedImageBytes(after)).toEqual({ imageCount: 1, imageBytes: 4_000 });
 		expect(JSON.stringify(after.messages)).toContain(IMAGE_OMITTED_FOR_REQUEST_SIZE_PLACEHOLDER);
-		expect(estimateProjectionRequestBytes(after)).toBeLessThan(estimateProjectionRequestBytes(before));
-
-		// Re-running with the same budget is a no-op.
+		expect(estimateMessagesRequestBytes(after.messages)).toBeLessThan(estimateMessagesRequestBytes(before.messages));
 		expect(planImageOmissionEdits(after, 4_050, 1)).toEqual({ edits: [], prunedImages: 0 });
 	});
 });
