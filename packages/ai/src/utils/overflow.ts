@@ -38,12 +38,15 @@ import type { AssistantMessage } from "../types.ts";
  * - DashScope/Qwen: "Range of input length should be [1, X]" (HTTP 400 invalid_parameter_error)
  * - Ollama: Some deployments truncate silently, others return errors like "prompt too long; exceeded max context length by X tokens"
  */
+export const REQUEST_BODY_SIZE_TIMEOUT_PATTERN =
+	/(?<![a-z0-9_])user_request_timeout(?![a-z0-9_])|\buse a smaller request size\b/i;
+
 const REQUEST_SIZE_OVERFLOW_PATTERNS = [
-	/(?<![a-z0-9_])(?:request_too_large|request_body_too_large|user_request_timeout)(?![a-z0-9_])/i, // Anthropic, OpenAI-compatible, and GitHub Copilot request-size codes
+	/(?<![a-z0-9_])(?:request_too_large|request_body_too_large)(?![a-z0-9_])/i, // Anthropic and OpenAI-compatible request-size codes
+	REQUEST_BODY_SIZE_TIMEOUT_PATTERN, // GitHub Copilot HTTP 408 oversized body upload timeout
 	/decoded body exceeds \d+ bytes/i, // OpenCode Go request byte-size limit, sent as HTTP 400
 	/body too large: \d+ bytes/i, // llama.cpp-family request byte-size limit
 	/exceeded limit on max bytes to request body/i, // Gateway/proxy request byte-size limit
-	/\buse a smaller request size\b/i, // GitHub Copilot HTTP 408 oversized body upload guidance
 	// HTTP 413 means request-size overflow regardless of provider or body text.
 	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
 	/^(?:[\w ./-]+ API error \(413\):|413(?:\s|:|$))/i,

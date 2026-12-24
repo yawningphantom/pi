@@ -1,9 +1,8 @@
 import type { ProviderResponse } from "../types.ts";
 import { headersToRecord } from "./headers.ts";
+import { REQUEST_BODY_SIZE_TIMEOUT_PATTERN } from "./overflow.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
-const REQUEST_BODY_SIZE_TIMEOUT_PATTERN =
-	/(?<![a-z0-9_])user_request_timeout(?![a-z0-9_])|\buse a smaller request size\b/i;
 
 interface ProviderRetryOptions {
 	maxRetries?: number;
@@ -21,6 +20,16 @@ interface ProviderRetryOptions {
 interface ProviderError extends Error {
 	status: number | undefined;
 	headers: Headers | undefined;
+	code?: unknown;
+}
+
+function isRequestBodySizeTimeout(error: ProviderError): boolean {
+	if (error.status !== 408) return false;
+	// OpenAI's APIError stores `code` separately when `error.message` contains only the human text.
+	if ("code" in error && typeof error.code === "string" && error.code.toLowerCase() === "user_request_timeout") {
+		return true;
+	}
+	return REQUEST_BODY_SIZE_TIMEOUT_PATTERN.test(error.message);
 }
 
 function isProviderError(error: unknown): error is ProviderError {
@@ -33,7 +42,7 @@ function isProviderError(error: unknown): error is ProviderError {
 
 /** Mirrors the pinned OpenAI/Anthropic SDK retry policy; review when either SDK is upgraded. */
 function isRetryableProviderError(error: ProviderError): boolean {
-	if (error.status === 408 && REQUEST_BODY_SIZE_TIMEOUT_PATTERN.test(error.message)) return false;
+	if (isRequestBodySizeTimeout(error)) return false;
 	const shouldRetry = error.headers?.get("x-should-retry");
 	if (shouldRetry === "true") return true;
 	if (shouldRetry === "false") return false;

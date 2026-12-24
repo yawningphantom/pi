@@ -107,9 +107,9 @@ describe("request-size-recovery", () => {
 		});
 
 		expect(visionEstimate).toBeGreaterThan(60_000);
-		// 2k backslashes -> 4k escaped in user text + 6k double-escaped in OpenAI tool arguments (~10k total), without the 50k image.
-		expect(blockedEstimate).toBeGreaterThan(10_000);
-		expect(blockedEstimate).toBeLessThan(13_000);
+		// 2k backslashes -> 4k escaped in user text + 8k double-escaped in OpenAI tool arguments (~12k total), without the 50k image.
+		expect(blockedEstimate).toBeGreaterThan(12_000);
+		expect(blockedEstimate).toBeLessThan(15_000);
 		expect(textOnlyEstimate).toBe(blockedEstimate);
 	});
 
@@ -159,5 +159,7 @@ describe("request-size-recovery", () => {
 		expect(JSON.stringify(after.messages)).toContain(IMAGE_OMITTED_FOR_REQUEST_SIZE_PLACEHOLDER);
 		expect(estimateMessagesRequestBytes(after.messages)).toBeLessThan(estimateMessagesRequestBytes(before.messages));
 		expect(planImageOmissionEdits(after, 4_050, 1)).toEqual({ edits: [], prunedImages: 0 });
+		// Restricting allowedTargetIds leaves unlisted entries untouched even at a zero budget.
+		expect(planImageOmissionEdits(after, 0, 0, new Set([customEntryId]))).toEqual({ edits: [], prunedImages: 0 });
 	});
 });

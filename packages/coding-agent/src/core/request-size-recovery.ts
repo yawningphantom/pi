@@ -52,17 +52,17 @@ export function estimateMessagesRequestBytes(
 
 /**
  * Count editable projected `ImageContent` blocks and their total base64 payload bytes.
- * When `endIndex` is given, only `projection.entries.slice(0, endIndex)` are counted.
+ * When `allowedTargetIds` is given, only entries whose `sourceEntry.id` is in the set are counted.
  */
 export function countProjectedImageBytes(
 	projection: SessionProjection,
-	endIndex = projection.entries.length,
+	allowedTargetIds?: ReadonlySet<string>,
 ): { imageCount: number; imageBytes: number } {
 	let imageCount = 0;
 	let imageBytes = 0;
-	const limit = Math.min(endIndex, projection.entries.length);
-	for (let i = 0; i < limit; i++) {
-		const content = editableImageBlocks(projection.entries[i]);
+	for (const entry of projection.entries) {
+		if (allowedTargetIds && !allowedTargetIds.has(entry.sourceEntry.id)) continue;
+		const content = editableImageBlocks(entry);
 		if (!content) continue;
 		for (const block of content) {
 			if (block.type === "image") {
@@ -83,8 +83,9 @@ export function planImageOmissionEdits(
 	projection: SessionProjection,
 	maxRetainedImageBytes: number,
 	minRetainedImages = 0,
+	allowedTargetIds?: ReadonlySet<string>,
 ): { edits: ProjectedImageEdit[]; prunedImages: number } {
-	const { imageCount, imageBytes } = countProjectedImageBytes(projection);
+	const { imageCount, imageBytes } = countProjectedImageBytes(projection, allowedTargetIds);
 	if (imageCount === 0 || imageBytes <= maxRetainedImageBytes) {
 		return { edits: [], prunedImages: 0 };
 	}
@@ -98,6 +99,7 @@ export function planImageOmissionEdits(
 
 	for (const entry of projection.entries) {
 		if (retainedBytes <= maxRetainedImageBytes || prunedImages >= maxPrunableImages) break;
+		if (allowedTargetIds && !allowedTargetIds.has(entry.sourceEntry.id)) continue;
 		const content = editableImageBlocks(entry);
 		if (!content) continue;
 
@@ -146,28 +148,47 @@ function estimateJsonStringBytes(text: string): number {
 	return Buffer.byteLength(text, "utf8") + extra;
 }
 
+function estimateDoubleEncodedJsonStringBytes(text: string): number {
+	// Outer string quotes (2) + escaped inner string quotes (4) = 6 base bytes.
+	let extra = 6;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		if (code === 0x22 || code === 0x5c) {
+			// `"` or `\` -> `\"` or `\\` -> `\\\"` or `\\\\` (+3 bytes).
+			extra += 3;
+		} else if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+			// `\n` -> `\\n` (+2 bytes).
+			extra += 2;
+		} else if (code < 0x20) {
+			// `\u00xx` -> `\\u00xx` (+6 bytes).
+			extra += 6;
+		}
+	}
+	return Buffer.byteLength(text, "utf8") + extra;
+}
+
 function estimateJsonBytes(value: unknown, extraStringEscapePass = false): number {
 	if (typeof value === "string") {
-		const once = estimateJsonStringBytes(value);
-		// OpenAI-family APIs serialize tool arguments as a JSON string inside the outer JSON body,
-		// so each escape sequence in a string value expands a second time.
-		return extraStringEscapePass ? once + (once - Buffer.byteLength(value, "utf8")) : once;
+		return extraStringEscapePass ? estimateDoubleEncodedJsonStringBytes(value) : estimateJsonStringBytes(value);
 	}
 	if (typeof value === "number" || typeof value === "boolean") return 8;
 	if (value === null || value === undefined) return 4;
 	if (Array.isArray(value)) {
-		let bytes = 2;
+		let bytes = extraStringEscapePass ? 4 : 2;
 		for (const item of value) bytes += estimateJsonBytes(item, extraStringEscapePass) + 1;
 		return bytes;
 	}
 	if (typeof value === "object") {
-		let bytes = 2;
+		let bytes = extraStringEscapePass ? 4 : 2;
 		const record = value as Record<string, unknown>;
 		for (const key in record) {
 			if (!Object.hasOwn(record, key)) continue;
 			const entry = record[key];
 			if (entry !== undefined) {
-				bytes += estimateJsonStringBytes(key) + 3 + estimateJsonBytes(entry, extraStringEscapePass);
+				const keyBytes = extraStringEscapePass
+					? estimateDoubleEncodedJsonStringBytes(key)
+					: estimateJsonStringBytes(key);
+				bytes += keyBytes + 2 + estimateJsonBytes(entry, extraStringEscapePass);
 			}
 		}
 		return bytes;

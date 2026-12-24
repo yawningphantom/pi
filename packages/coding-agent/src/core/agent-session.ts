@@ -908,8 +908,14 @@ export class AgentSession {
 		maxRetainedImageBytes: number,
 		minRetainedImages = 0,
 		projection: SessionProjection = this.sessionManager.buildSessionProjection(),
+		allowedTargetIds?: ReadonlySet<string>,
 	): number {
-		const { edits, prunedImages } = planImageOmissionEdits(projection, maxRetainedImageBytes, minRetainedImages);
+		const { edits, prunedImages } = planImageOmissionEdits(
+			projection,
+			maxRetainedImageBytes,
+			minRetainedImages,
+			allowedTargetIds,
+		);
 		if (edits.length === 0) return 0;
 		for (const edit of edits) {
 			const editId = this.sessionManager.appendContextEdit(edit.targetId, edit.replacement);
@@ -958,30 +964,22 @@ export class AgentSession {
 		);
 	}
 
-	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
+	/** Whether `projection`, the current session projection, exceeds the token compaction threshold of `model`. */
 	private _exceedsCompactionThreshold(model: Model<Api>, projection: SessionProjection): boolean {
-		const settings = this.settingsManager.getCompactionSettings(model);
-		if (!settings.enabled) return false;
-		if (this._exceedsRequestByteThreshold(model, projection)) return true;
 		if (model.contextWindow <= 0) return false;
 		return shouldCompact(
 			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
 			model.contextWindow,
-			settings,
+			this.settingsManager.getCompactionSettings(model),
 		);
 	}
 
 	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
-		let projection = this.sessionManager.buildSessionProjection();
+		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
+		// Request byte limits are also enforced in prepareRequest after model redirection hooks run.
 		const model = this.model;
-		if (!model || isVirtualModel(model)) {
-			return { ...context, messages: projection.messages };
-		}
-		if (this._pruneImagesForModelRequestLimit(model, projection) > 0) {
-			projection = this.sessionManager.buildSessionProjection();
-		}
-		if (!this._exceedsCompactionThreshold(model, projection)) {
+		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
 			return { ...context, messages: projection.messages };
 		}
 		await this._runAutoCompaction("threshold", false);
@@ -1010,7 +1008,8 @@ export class AgentSession {
 				},
 				signal,
 			);
-			const usesCanonicalContext = previous?.context === undefined || previous.context === initialCanonicalContext;
+			const usesCanonicalMessages =
+				previous?.context === undefined || previous.context.messages === initialCanonicalContext.messages;
 			let context = previous?.context ?? initialCanonicalContext;
 			const model = previous?.model ?? this.agent.state.model;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
@@ -1019,26 +1018,27 @@ export class AgentSession {
 				targetModel: Model<Api>,
 				includeTokenThreshold: boolean,
 			): Promise<void> => {
-				if (!usesCanonicalContext || signal?.aborted || this._agentRunAbortRequested) return;
+				if (!usesCanonicalMessages || signal?.aborted || this._agentRunAbortRequested) return;
 				let changed = false;
 				if (this._pruneImagesForModelRequestLimit(targetModel, projection) > 0) {
 					projection = this.sessionManager.buildSessionProjection();
 					changed = true;
 				}
 				if (signal?.aborted || this._agentRunAbortRequested) {
-					if (changed) context = buildCanonicalContext(projection);
+					if (changed)
+						context = { ...context, messages: projection.messages, tools: this.agent.state.tools.slice() };
 					return;
 				}
-				const needsCompaction = includeTokenThreshold
-					? this._exceedsCompactionThreshold(targetModel, projection)
-					: this._exceedsRequestByteThreshold(targetModel, projection);
+				const needsCompaction =
+					this._exceedsRequestByteThreshold(targetModel, projection) ||
+					(includeTokenThreshold && this._exceedsCompactionThreshold(targetModel, projection));
 				if (needsCompaction) {
 					await this._runAutoCompaction("threshold", false);
 					projection = this.sessionManager.buildSessionProjection();
 					changed = true;
 				}
 				if (changed) {
-					context = buildCanonicalContext(projection);
+					context = { ...context, messages: projection.messages, tools: this.agent.state.tools.slice() };
 				}
 			};
 
@@ -3413,8 +3413,16 @@ export class AgentSession {
 					: -1;
 			const preResponseEndIndex =
 				projectedAssistantIndex >= 0 ? projectedAssistantIndex : currentProjection.entries.length;
+			const preResponseTargetIds = new Set(
+				currentProjection.entries.slice(0, preResponseEndIndex).map((entry) => entry.sourceEntry.id),
+			);
+			// Pre-prompt checks (`skipAbortedCheck === false`) run before `before_agent_start` and model selection;
+			// defer reactive image omission to post-run recovery or `prepareRequest` after cancellation/routing resolve.
 			const canPruneRequestImages =
-				requestSizeOverflow && messageModel !== undefined && this._modelTransmitsImages(messageModel);
+				skipAbortedCheck &&
+				requestSizeOverflow &&
+				messageModel !== undefined &&
+				this._modelTransmitsImages(messageModel);
 
 			if (this._overflowRecoveryAttempted) {
 				if (
@@ -3423,11 +3431,11 @@ export class AgentSession {
 					this._imageOverflowCeilingBytes !== undefined &&
 					this._imageOverflowCeilingBytes > 0
 				) {
-					const { imageBytes } = countProjectedImageBytes(currentProjection, preResponseEndIndex);
+					const { imageBytes } = countProjectedImageBytes(currentProjection, preResponseTargetIds);
 					if (imageBytes > 0) {
 						const nextCeiling = Math.floor(Math.min(this._imageOverflowCeilingBytes, imageBytes) / 2);
 						this._omitRecoveryAttempt(assistantMessage);
-						if (this._pruneProjectedImages(nextCeiling) > 0) {
+						if (this._pruneProjectedImages(nextCeiling, 0, undefined, preResponseTargetIds) > 0) {
 							this._imageOverflowCeilingBytes = nextCeiling;
 							this._imageOverflowRetries++;
 							this._failedResponse = assistantMessage;
@@ -3460,7 +3468,7 @@ export class AgentSession {
 
 			// Persistently omit the selected final attempt before post-run recovery compaction.
 			const preResponseImageBytes = canPruneRequestImages
-				? countProjectedImageBytes(currentProjection, preResponseEndIndex).imageBytes
+				? countProjectedImageBytes(currentProjection, preResponseTargetIds).imageBytes
 				: 0;
 			this._overflowRecoveryAttempted = true;
 			this._omitRecoveryAttempt(assistantMessage);
@@ -3470,7 +3478,7 @@ export class AgentSession {
 				!prepareCompaction(this.sessionManager.getBranch(), settings)
 			) {
 				const nextCeiling = Math.floor(preResponseImageBytes / 2);
-				if (this._pruneProjectedImages(nextCeiling) > 0) {
+				if (this._pruneProjectedImages(nextCeiling, 0, undefined, preResponseTargetIds) > 0) {
 					this._imageOverflowCeilingBytes = nextCeiling;
 					this._imageOverflowRetries = 1;
 					this._failedResponse = assistantMessage;
@@ -3481,11 +3489,13 @@ export class AgentSession {
 			const retry = await this._runAutoCompaction("overflow", willRetry);
 			if (retry && canPruneRequestImages && preResponseImageBytes > 0 && !this._agentRunAbortRequested) {
 				const halfImageBytes = Math.floor(preResponseImageBytes / 2);
+				const postCompactionProjection = this.sessionManager.buildSessionProjection();
 				const postCompactionImageBytes = countProjectedImageBytes(
-					this.sessionManager.buildSessionProjection(),
+					postCompactionProjection,
+					preResponseTargetIds,
 				).imageBytes;
 				if (postCompactionImageBytes > halfImageBytes) {
-					this._pruneProjectedImages(halfImageBytes);
+					this._pruneProjectedImages(halfImageBytes, 0, postCompactionProjection, preResponseTargetIds);
 					this._imageOverflowCeilingBytes = halfImageBytes;
 					this._imageOverflowRetries = 1;
 				} else if (postCompactionImageBytes > 0) {

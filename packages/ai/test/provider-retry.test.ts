@@ -50,6 +50,15 @@ describe("provider request retries", () => {
 		await expect(retryProviderRequest(nonRetried, { maxRetries: 2 })).rejects.toBe(bodySizeError);
 		expect(nonRetried).toHaveBeenCalledTimes(1);
 
+		const structuredSdk408 = Object.assign(new Error("408 Timed out reading request body"), {
+			status: 408,
+			code: "user_request_timeout",
+			headers: new Headers(),
+		});
+		const nonRetriedStructured = vi.fn<() => Promise<string>>().mockRejectedValue(structuredSdk408);
+		await expect(retryProviderRequest(nonRetriedStructured, { maxRetries: 2 })).rejects.toBe(structuredSdk408);
+		expect(nonRetriedStructured).toHaveBeenCalledTimes(1);
+
 		const genericBodyTimeout = Object.assign(new Error("408 Timed out reading request body"), {
 			status: 408,
 			headers: new Headers({ "retry-after-ms": "0" }),
