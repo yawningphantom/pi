@@ -909,45 +909,52 @@ export class AgentSession {
 		minRetainedImages = 0,
 		projection: SessionProjection = this.sessionManager.buildSessionProjection(),
 		allowedTargetIds?: ReadonlySet<string>,
-	): number {
+	): { prunedImages: number; projection: SessionProjection } {
 		const { edits, prunedImages } = planImageOmissionEdits(
 			projection,
 			maxRetainedImageBytes,
 			minRetainedImages,
 			allowedTargetIds,
 		);
-		if (edits.length === 0) return 0;
+		if (edits.length === 0) return { prunedImages: 0, projection };
 		for (const edit of edits) {
 			const editId = this.sessionManager.appendContextEdit(edit.targetId, edit.replacement);
 			const entry = this.sessionManager.getEntry(editId);
 			if (entry) this._emit({ type: "entry_appended", entry });
 		}
-		this._refreshFinalizedContext();
-		return prunedImages;
+		return { prunedImages, projection: this._refreshFinalizedContext() };
 	}
 
 	/** Omit older projected images when serialized context approaches `model.inputLimits.maxRequestBytes`. */
-	private _pruneImagesForModelRequestLimit(model: Model<Api>, projection: SessionProjection): number {
+	private _pruneImagesForModelRequestLimit(
+		model: Model<Api>,
+		projection: SessionProjection,
+	): { prunedImages: number; projection: SessionProjection } {
 		const maxRequestBytes = model.inputLimits?.maxRequestBytes;
-		if (maxRequestBytes === undefined || maxRequestBytes <= 0 || !this._modelTransmitsImages(model)) return 0;
+		if (maxRequestBytes === undefined || maxRequestBytes <= 0 || !this._modelTransmitsImages(model)) {
+			return { prunedImages: 0, projection };
+		}
 		const triggerBytes = Math.floor(maxRequestBytes * REQUEST_BYTES_TRIGGER_RATIO);
 		const estimatedBytes = estimateMessagesRequestBytes(projection.messages, { model, blockImages: false });
-		if (estimatedBytes <= triggerBytes) return 0;
+		if (estimatedBytes <= triggerBytes) return { prunedImages: 0, projection };
 
 		const { imageCount, imageBytes } = countProjectedImageBytes(projection);
-		if (imageCount === 0) return 0;
+		if (imageCount === 0) return { prunedImages: 0, projection };
 
 		const nonImageBytes = Math.max(0, estimatedBytes - imageBytes);
 		const targetImageBytes = Math.max(0, Math.floor(maxRequestBytes * REQUEST_BYTES_TARGET_RATIO) - nonImageBytes);
-		let pruned = this._pruneProjectedImages(targetImageBytes, 1, projection);
-		const postPruneProjection = pruned > 0 ? this.sessionManager.buildSessionProjection() : projection;
+		const firstPass = this._pruneProjectedImages(targetImageBytes, 1, projection);
+		let pruned = firstPass.prunedImages;
+		let nextProjection = firstPass.projection;
 		if (
-			estimateMessagesRequestBytes(postPruneProjection.messages, { model, blockImages: false }) >
+			estimateMessagesRequestBytes(nextProjection.messages, { model, blockImages: false }) >
 			Math.floor(maxRequestBytes * REQUEST_BYTES_HARD_RATIO)
 		) {
-			pruned += this._pruneProjectedImages(targetImageBytes, 0, postPruneProjection);
+			const secondPass = this._pruneProjectedImages(targetImageBytes, 0, nextProjection);
+			pruned += secondPass.prunedImages;
+			nextProjection = secondPass.projection;
 		}
-		return pruned;
+		return { prunedImages: pruned, projection: nextProjection };
 	}
 
 	/** Whether non-image request bytes exceed `model.inputLimits.maxRequestBytes` trigger threshold. */
@@ -1084,12 +1091,9 @@ export class AgentSession {
 						return { ...prepared, context, model, thinkingLevel };
 					}
 
-					let projection = baseProjection;
-					let changed = false;
-					if (this._pruneImagesForModelRequestLimit(model, projection) > 0) {
-						projection = this.sessionManager.buildSessionProjection();
-						changed = true;
-					}
+					const pruned = this._pruneImagesForModelRequestLimit(model, baseProjection);
+					let projection = pruned.projection;
+					let changed = pruned.prunedImages > 0;
 					if (!signal?.aborted && !this._agentRunAbortRequested) {
 						const needsCompaction =
 							this._exceedsRequestByteThreshold(model, projection) ||
@@ -1214,12 +1218,13 @@ export class AgentSession {
 	// Event Subscription
 	// =========================================================================
 
-	private _refreshFinalizedContext(): void {
+	private _refreshFinalizedContext(): SessionProjection {
 		const projection = this.sessionManager.buildSessionProjection();
 		for (const entry of projection.entries) {
 			for (const message of entry.messages) this._entryIdsByMessage.set(message, entry.sourceEntry.id);
 		}
 		this.agent.state.messages = projection.messages;
+		return projection;
 	}
 
 	private _applyBoundaryDrafts(manager: SessionManager, drafts: SessionBoundaryDraft[]): SessionEntry[] {
@@ -3489,7 +3494,7 @@ export class AgentSession {
 					if (imageBytes > 0) {
 						const nextCeiling = Math.floor(Math.min(this._imageOverflowCeilingBytes, imageBytes) / 2);
 						this._omitRecoveryAttempt(assistantMessage);
-						if (this._pruneProjectedImages(nextCeiling, 0, undefined, preResponseTargetIds) > 0) {
+						if (this._pruneProjectedImages(nextCeiling, 0, undefined, preResponseTargetIds).prunedImages > 0) {
 							this._imageOverflowCeilingBytes = nextCeiling;
 							this._imageOverflowRetries++;
 							this._failedResponse = assistantMessage;
@@ -3532,7 +3537,7 @@ export class AgentSession {
 				!prepareCompaction(this.sessionManager.getBranch(), settings)
 			) {
 				const nextCeiling = Math.floor(preResponseImageBytes / 2);
-				if (this._pruneProjectedImages(nextCeiling, 0, undefined, preResponseTargetIds) > 0) {
+				if (this._pruneProjectedImages(nextCeiling, 0, undefined, preResponseTargetIds).prunedImages > 0) {
 					this._imageOverflowCeilingBytes = nextCeiling;
 					this._imageOverflowRetries = 1;
 					this._failedResponse = assistantMessage;
