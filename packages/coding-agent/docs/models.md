@@ -99,7 +99,7 @@ Use `inputLimits.images.resize` to control how Pi encodes new image attachments,
 }
 ```
 
-`maxBytes` limits the base64-encoded payload. Omitted resize fields use conservative defaults of 2000 by 2000 pixels, 4.5 MiB encoded, and JPEG quality 80. Images are encoded once; changing models does not rewrite historical images. The catalog can also describe hard request limits with `inputLimits.maxRequestBytes`, `images.maxPerMessage`, and `images.maxPerRequest`, but Pi does not yet rewrite or reject history based on them.
+`maxBytes` limits the base64-encoded payload. Omitted resize fields use conservative defaults of 2000 by 2000 pixels, 4.5 MiB encoded, and JPEG quality 80. Images are encoded once; changing models does not rewrite historical images. When `inputLimits.maxRequestBytes` is set and the heuristic request-byte estimate crosses 85% of that limit, Pi appends `context_edit` replacements omitting the oldest editable projected images (keeping the newest image unless even it pushes the estimate past 95% of the limit) and falls back to threshold compaction when non-image content alone exceeds the limit. On explicit provider request-size rejections (such as HTTP 413), Pi also halves retained projected image bytes across bounded recovery attempts when compaction has nothing to summarize or leaves most image bytes in the kept tail. The catalog can also describe `images.maxPerMessage` and `images.maxPerRequest`, though Pi does not yet rewrite or reject history based on image counts.
 
 <a id="prompt-cache-lifetimes"></a>
 

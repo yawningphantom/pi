@@ -39,6 +39,10 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	"reached (?:your monthly|today's) .*?(?:allowance|limit)",
 	"Monthly Google AI Ultra allowance reached",
 	"is not available on the Google AI Ultra plan",
+
+	// GitHub Copilot HTTP 408 request-body size rejection: deterministic for the same payload.
+	"(?<![a-z0-9_])user_request_timeout(?![a-z0-9_])",
+	"\\buse a smaller request size\\b",
 ]);
 
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([

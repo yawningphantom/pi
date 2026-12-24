@@ -38,6 +38,41 @@ describe("provider request retries", () => {
 		expect(request).toHaveBeenCalledTimes(1);
 	});
 
+	it("does not retry HTTP 408 request-body size timeouts while keeping generic 408 retryable", async () => {
+		vi.useFakeTimers();
+		const bodySizeError = Object.assign(
+			new Error(
+				'408 {"message":"Timed out reading request body. Try again, or use a smaller request size.","code":"user_request_timeout"}',
+			),
+			{ status: 408, headers: new Headers({ "x-should-retry": "true" }) },
+		);
+		const nonRetried = vi.fn<() => Promise<string>>().mockRejectedValue(bodySizeError);
+		await expect(retryProviderRequest(nonRetried, { maxRetries: 2 })).rejects.toBe(bodySizeError);
+		expect(nonRetried).toHaveBeenCalledTimes(1);
+
+		const structuredSdk408 = Object.assign(new Error("408 Timed out reading request body"), {
+			status: 408,
+			code: "user_request_timeout",
+			headers: new Headers(),
+		});
+		const nonRetriedStructured = vi.fn<() => Promise<string>>().mockRejectedValue(structuredSdk408);
+		await expect(retryProviderRequest(nonRetriedStructured, { maxRetries: 2 })).rejects.toBe(structuredSdk408);
+		expect(nonRetriedStructured).toHaveBeenCalledTimes(1);
+
+		const genericBodyTimeout = Object.assign(new Error("408 Timed out reading request body"), {
+			status: 408,
+			headers: new Headers({ "retry-after-ms": "0" }),
+		});
+		const generic408 = vi
+			.fn<() => Promise<string>>()
+			.mockRejectedValueOnce(genericBodyTimeout)
+			.mockResolvedValue("ok");
+		const result = retryProviderRequest(generic408, { maxRetries: 1 });
+		await vi.advanceTimersByTimeAsync(0);
+		await expect(result).resolves.toBe("ok");
+		expect(generic408).toHaveBeenCalledTimes(2);
+	});
+
 	it("does not retry statuses listed in noRetryStatuses", async () => {
 		const error = providerError(504, { "retry-after-ms": "0" });
 		const request = vi.fn<() => Promise<string>>().mockRejectedValue(error);

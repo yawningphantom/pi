@@ -826,19 +826,24 @@ function findProjectedCutPoint(
 	const isOmitted = (entry: ProjectedSessionEntry): boolean =>
 		isIntrinsicallyVisible(entry) && entry.messages.length === 0;
 	const omittedSuffixIds = new Set(suffix.filter(isOmitted).map((entry) => entry.sourceEntry.id));
-	const hasExternalReplacement = suffix.some(
+	const firstOmittedAssistantIndex = suffix.findIndex(
 		(entry) =>
-			entry.sourceEntry.type === "context_edit" &&
-			entry.sourceEntry.replacement !== null &&
-			!omittedSuffixIds.has(entry.sourceEntry.targetId),
+			entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "assistant" && isOmitted(entry),
 	);
+	const hasPostAttemptReplacement =
+		firstOmittedAssistantIndex >= 0 &&
+		suffix
+			.slice(firstOmittedAssistantIndex + 1)
+			.some(
+				(entry) =>
+					entry.sourceEntry.type === "context_edit" &&
+					entry.sourceEntry.replacement !== null &&
+					!omittedSuffixIds.has(entry.sourceEntry.targetId),
+			);
 	const isRecoveryOmissionSuffix =
 		exceededBudget &&
-		!hasExternalReplacement &&
-		suffix.some(
-			(entry) =>
-				entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "assistant" && isOmitted(entry),
-		) &&
+		firstOmittedAssistantIndex >= 0 &&
+		!hasPostAttemptReplacement &&
 		suffix.every(
 			(entry) => entry.sourceEntry.type !== "compaction" && (!isIntrinsicallyVisible(entry) || isOmitted(entry)),
 		);
