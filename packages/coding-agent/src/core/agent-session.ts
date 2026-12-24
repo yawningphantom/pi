@@ -987,66 +987,19 @@ export class AgentSession {
 	}
 
 	private _installAgentRequestProjection(): void {
-		const previousPrepareRequest = this.agent.prepareRequest;
-		this.agent.prepareRequest = async (request, signal) => {
-			const failed = this._failedResponse;
-			this._failedResponse = undefined;
-			const buildCanonicalContext = (nextProjection: SessionProjection): AgentContext => ({
-				...request.context,
-				messages: nextProjection.messages,
-				// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
-				tools: this.agent.state.tools.slice(),
-			});
-			let projection = this.sessionManager.buildSessionProjection();
-			const initialCanonicalContext = buildCanonicalContext(projection);
-			const previous = await previousPrepareRequest?.(
-				{
-					...request,
-					context: initialCanonicalContext,
-					model: this.agent.state.model,
-					thinkingLevel: this.agent.state.thinkingLevel,
-				},
-				signal,
-			);
-			const usesCanonicalMessages =
-				previous?.context === undefined || previous.context.messages === initialCanonicalContext.messages;
-			let context = previous?.context ?? initialCanonicalContext;
-			const model = previous?.model ?? this.agent.state.model;
-			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
+		const initialPrepareRequest = this.agent.prepareRequest;
+		let depth = 0;
+		let latestProjection: SessionProjection | undefined;
+		let routedVirtualModel = false;
 
-			const enforceTargetModelLimits = async (
-				targetModel: Model<Api>,
-				includeTokenThreshold: boolean,
-			): Promise<void> => {
-				if (!usesCanonicalMessages || signal?.aborted || this._agentRunAbortRequested) return;
-				let changed = false;
-				if (this._pruneImagesForModelRequestLimit(targetModel, projection) > 0) {
-					projection = this.sessionManager.buildSessionProjection();
-					changed = true;
-				}
-				if (signal?.aborted || this._agentRunAbortRequested) {
-					if (changed)
-						context = { ...context, messages: projection.messages, tools: this.agent.state.tools.slice() };
-					return;
-				}
-				const needsCompaction =
-					this._exceedsRequestByteThreshold(targetModel, projection) ||
-					(includeTokenThreshold && this._exceedsCompactionThreshold(targetModel, projection));
-				if (needsCompaction) {
-					await this._runAutoCompaction("threshold", false);
-					projection = this.sessionManager.buildSessionProjection();
-					changed = true;
-				}
-				if (changed) {
-					context = { ...context, messages: projection.messages, tools: this.agent.state.tools.slice() };
-				}
-			};
-
-			if (!isVirtualModel(model)) {
-				if (model) await enforceTargetModelLimits(model, false);
-				return { ...previous, context, model, thinkingLevel };
-			}
-
+		const resolveVirtualRoute = async (
+			model: Model<Api>,
+			context: AgentContext,
+			thinkingLevel: ThinkingLevel,
+			failed: AssistantMessage | undefined,
+			signal: AbortSignal | undefined,
+		): Promise<{ model: Model<Api>; thinkingLevel: ThinkingLevel }> => {
+			if (!isVirtualModel(model)) return { model, thinkingLevel };
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
 			// start a turn; extension messages can follow them, e.g. from before_agent_start.
@@ -1067,11 +1020,106 @@ export class AgentSession {
 				);
 				if (entry) this._emit({ type: "entry_appended", entry });
 			}
-			// The route stands: the router already decided this request. The state entry does not change
-			// the projection.
-			await enforceTargetModelLimits(route.model, true);
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			routedVirtualModel = true;
+			return { model: route.model, thinkingLevel: route.thinkingLevel };
 		};
+
+		const basePrepareRequest: NonNullable<Agent["prepareRequest"]> = async (request, signal) => {
+			const failed = this._failedResponse;
+			this._failedResponse = undefined;
+			const projection = this.sessionManager.buildSessionProjection();
+			latestProjection = projection;
+			const canonicalContext: AgentContext = {
+				...request.context,
+				messages: projection.messages,
+				// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
+				tools: this.agent.state.tools.slice(),
+			};
+			const previous = await initialPrepareRequest?.(
+				{
+					...request,
+					context: canonicalContext,
+					model: this.agent.state.model,
+					thinkingLevel: this.agent.state.thinkingLevel,
+				},
+				signal,
+			);
+			const context = previous?.context ?? canonicalContext;
+			const selectedModel = previous?.model ?? this.agent.state.model;
+			const selectedThinking = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
+			if (!selectedModel) return { ...previous, context, model: selectedModel, thinkingLevel: selectedThinking };
+			const resolved = await resolveVirtualRoute(selectedModel, context, selectedThinking, failed, signal);
+			return { ...previous, context, model: resolved.model, thinkingLevel: resolved.thinkingLevel };
+		};
+
+		const wrapPrepareRequest = (
+			handler: NonNullable<Agent["prepareRequest"]>,
+		): NonNullable<Agent["prepareRequest"]> => {
+			return async (request, signal) => {
+				if (depth === 0) {
+					latestProjection = undefined;
+					routedVirtualModel = false;
+				}
+				depth++;
+				try {
+					const prepared = (await handler(request, signal)) ?? undefined;
+					if (depth > 1 || !prepared) return prepared;
+
+					let context = prepared.context ?? request.context;
+					let model = prepared.model ?? this.agent.state.model;
+					let thinkingLevel = prepared.thinkingLevel ?? this.agent.state.thinkingLevel;
+					if (model && isVirtualModel(model)) {
+						const routed = await resolveVirtualRoute(model, context, thinkingLevel, undefined, signal);
+						model = routed.model;
+						thinkingLevel = routed.thinkingLevel;
+					}
+					const baseProjection = latestProjection;
+					if (
+						!model ||
+						!baseProjection ||
+						context.messages !== baseProjection.messages ||
+						signal?.aborted ||
+						this._agentRunAbortRequested
+					) {
+						return { ...prepared, context, model, thinkingLevel };
+					}
+
+					let projection = baseProjection;
+					let changed = false;
+					if (this._pruneImagesForModelRequestLimit(model, projection) > 0) {
+						projection = this.sessionManager.buildSessionProjection();
+						changed = true;
+					}
+					if (!signal?.aborted && !this._agentRunAbortRequested) {
+						const needsCompaction =
+							this._exceedsRequestByteThreshold(model, projection) ||
+							(routedVirtualModel && this._exceedsCompactionThreshold(model, projection));
+						if (needsCompaction) {
+							await this._runAutoCompaction("threshold", false);
+							projection = this.sessionManager.buildSessionProjection();
+							changed = true;
+						}
+					}
+					if (changed) {
+						// Refresh only messages so hook-restricted executable `context.tools` remain intact.
+						context = { ...context, messages: projection.messages };
+					}
+					return { ...prepared, context, model, thinkingLevel };
+				} finally {
+					depth--;
+				}
+			};
+		};
+
+		let currentHandler: Agent["prepareRequest"] = wrapPrepareRequest(basePrepareRequest);
+		Object.defineProperty(this.agent, "prepareRequest", {
+			configurable: true,
+			enumerable: true,
+			get: () => currentHandler,
+			set: (next: Agent["prepareRequest"]) => {
+				currentHandler = next ? wrapPrepareRequest(next) : undefined;
+			},
+		});
 	}
 
 	private async _dispatchTurnEndBoundary(
@@ -3413,8 +3461,14 @@ export class AgentSession {
 					: -1;
 			const preResponseEndIndex =
 				projectedAssistantIndex >= 0 ? projectedAssistantIndex : currentProjection.entries.length;
+			const postAssistantEditedIds = new Set(
+				entriesAfterAssistant.flatMap((entry) => (entry.type === "context_edit" ? [entry.targetId] : [])),
+			);
 			const preResponseTargetIds = new Set(
-				currentProjection.entries.slice(0, preResponseEndIndex).map((entry) => entry.sourceEntry.id),
+				currentProjection.entries
+					.slice(0, preResponseEndIndex)
+					.map((entry) => entry.sourceEntry.id)
+					.filter((id) => !postAssistantEditedIds.has(id)),
 			);
 			// Pre-prompt checks (`skipAbortedCheck === false`) run before `before_agent_start` and model selection;
 			// defer reactive image omission to post-run recovery or `prepareRequest` after cancellation/routing resolve.

@@ -644,14 +644,21 @@ describe("Request-size overflow recovery", () => {
 		const largeModel = harness.faux.models.find((m) => m.id === "large-cap")!;
 		const smallModel = harness.faux.models.find((m) => m.id === "small-cap")!;
 		let targetModel = largeModel;
+		let restrictTools = false;
 		let hookCalls = 0;
-		const sessionWithRebuild = harness.session as unknown as { _installAgentRequestProjection(): void };
-		harness.session.agent.prepareRequest = async (req) => {
+		const prepareRequest = harness.session.agent.prepareRequest!;
+		harness.session.agent.prepareRequest = async (req, signal) => {
 			hookCalls++;
-			// Return a shallow copy of context so usesCanonicalMessages exercises message-array identity.
-			return { context: { ...req.context }, model: targetModel, thinkingLevel: req.thinkingLevel };
+			const prepared = await prepareRequest(req, signal);
+			return {
+				...prepared,
+				context: {
+					...prepared!.context!,
+					...(restrictTools ? { tools: [] } : {}),
+				},
+				model: targetModel,
+			};
 		};
-		sessionWithRebuild._installAgentRequestProjection();
 
 		const imageChunk = "M".repeat(2_300_000);
 		harness.sessionManager.appendMessage({
@@ -680,23 +687,114 @@ describe("Request-size overflow recovery", () => {
 			},
 			(context) => {
 				observedBytes.push(Buffer.byteLength(JSON.stringify(context)));
-				return fauxAssistantMessage("Pruned for small-cap");
+				return fauxAssistantMessage(
+					fauxToolCall("bash", { command: "echo forbidden", timeout: null }, { id: "c2" }),
+					{
+						stopReason: "toolUse",
+					},
+				);
+			},
+			(context) => {
+				observedBytes.push(Buffer.byteLength(JSON.stringify(context)));
+				return fauxAssistantMessage("Pruned for small-cap with restricted tools preserved");
 			},
 		]);
 
-		// Selected model is small-cap (5 MiB), redirected to large-cap (32 MiB) across a tool continuation.
+		// Selected model is small-cap (5 MiB), redirected via public wrapper to large-cap (32 MiB) across a tool continuation.
 		await harness.session.prompt("First request");
 		expect(hookCalls).toBe(2);
 		expect(harness.session.getLastAssistantText()).toBe("Kept across continuation for large-cap");
 		expect(observedBytes[0]).toBeGreaterThan(6 * 1024 * 1024);
 		expect(observedBytes[1]).toBeGreaterThan(6 * 1024 * 1024);
 
-		// Redirecting to small-cap (5 MiB) prunes below 5 MiB while invoking the hook once for that request.
+		// Redirecting to small-cap (5 MiB) with tools: [] prunes below 5 MiB while preserving tools: [].
 		targetModel = smallModel;
+		restrictTools = true;
 		await harness.session.prompt("Second request");
-		expect(hookCalls).toBe(3);
-		expect(harness.session.getLastAssistantText()).toBe("Pruned for small-cap");
+		expect(hookCalls).toBe(4);
+		expect(harness.session.getLastAssistantText()).toBe("Pruned for small-cap with restricted tools preserved");
 		expect(observedBytes[2]).toBeLessThan(5 * 1024 * 1024);
+		const toolError = harness.session.messages.find(
+			(m) => m.role === "toolResult" && m.toolCallId === "c2" && m.isError,
+		);
+		expect(toolError).toBeDefined();
+	});
+
+	it("preserves unsent turn_end context_edit replacement images on earlier entries during 413 recovery", async () => {
+		let userEntryId = "";
+		let edited = false;
+		const unsentImage = "U".repeat(256 * 1024);
+		const harness = await createHarness({
+			provider: "github-copilot",
+			models: [{ id: "faux-copilot", contextWindow: 1_000_000 }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("turn_end", () => {
+						if (edited) return;
+						edited = true;
+						return {
+							entries: [
+								{
+									type: "context_edit",
+									targetId: userEntryId,
+									replacement: {
+										content: [
+											{ type: "text", text: "Replaced with unsent screenshot" },
+											{ type: "image", mimeType: "image/png", data: unsentImage },
+										],
+									},
+								},
+							],
+						};
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+
+		userEntryId = harness.sessionManager.appendMessage({
+			role: "user",
+			content: "Earlier prompt without images",
+			timestamp: Date.now() - 5_000,
+		});
+		const model = harness.getModel();
+		harness.sessionManager.appendMessage({
+			...fauxAssistantMessage(fauxToolCall("read", { path: "old" }, { id: "old-read" }), {
+				stopReason: "toolUse",
+				timestamp: Date.now() - 4_000,
+			}),
+			provider: model.provider,
+			api: model.api,
+			model: model.id,
+		});
+		harness.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "old-read",
+			toolName: "read",
+			content: [
+				{ type: "image", mimeType: "image/png", data: "V".repeat(512 * 1024) },
+				{ type: "image", mimeType: "image/png", data: "W".repeat(512 * 1024) },
+			],
+			isError: false,
+			timestamp: Date.now() - 3_500,
+		});
+		harness.session.refreshContext();
+
+		let retrySawUnsentReplacement = false;
+		harness.setResponses([
+			() => {
+				throw new Error(COPILOT_CHAT_413);
+			},
+			(context) => {
+				retrySawUnsentReplacement = JSON.stringify(context).includes(unsentImage.slice(0, 64));
+				return fauxAssistantMessage("Recovered keeping unsent replacement image");
+			},
+		]);
+
+		await harness.session.prompt("Continue");
+
+		expect(retrySawUnsentReplacement).toBe(true);
+		expect(harness.session.getLastAssistantText()).toBe("Recovered keeping unsent replacement image");
 	});
 
 	it("proactively compacts a resumed text-only session exceeding maxRequestBytes on the first prompt", async () => {
